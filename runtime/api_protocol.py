@@ -1,8 +1,9 @@
 """OpenAI message normalization and incremental checkpoint output framing."""
+import codecs
 import json
 import re
 
-from engine.tool_calls import openai_tool_calls,parse_tool_calls
+from engine.tool_calls import openai_tool_calls,parse_tool_calls,parse_tool_call_bodies
 from tool_schema import ToolSchemaError,ToolCallError,validate_tool_schema
 
 
@@ -13,7 +14,7 @@ class RequestError(ValueError):
 THINKING_EFFORT_BUDGETS = dict(low=1024, medium=4096, high=16384)
 
 
-def _thinking_options(body):
+def _thinking_options(body,qwen4=False):
     template = body.get('chat_template_kwargs')
     if template is None:
         template = {}
@@ -42,8 +43,10 @@ def _thinking_options(body):
             raise RequestError('Thinking switches must be booleans.')
 
     def effort_value(value):
-        if not isinstance(value, str) or value not in ('none', 'off', *THINKING_EFFORT_BUDGETS):
-            raise RequestError('reasoning_effort must be none, off, low, medium, or high.')
+        choices=('none','off',*THINKING_EFFORT_BUDGETS)
+        if qwen4:choices+=('xhigh',)
+        if not isinstance(value,str) or value not in choices:
+            raise RequestError('Unsupported reasoning_effort. Choose '+', '.join(choices)+'.')
 
     def budget_value(value):
         if type(value) is not int or value < 1:
@@ -74,7 +77,7 @@ def _text(value,allow_none=False):
     raise RequestError('Only text message content is supported.')
 
 
-def normalize_request(body,model,max_output=4096):
+def normalize_request(body,model,max_output=4096,*,qwen4=False):
     if type(max_output) is not int or max_output<0:
         raise ValueError('Output limit must be zero or a positive integer.')
     if not isinstance(body,dict):raise RequestError('Expected a JSON object.')
@@ -143,7 +146,7 @@ def normalize_request(body,model,max_output=4096):
         if type(budget) is not int or budget<1 or (max_output and budget>max_output):
             limit=f'1..{max_output}' if max_output else 'a positive integer or null'
             raise RequestError(f'max_tokens must be {limit}.')
-    thinking_options=_thinking_options(body)
+    thinking_options=_thinking_options(body,qwen4)
     if not isinstance(body.get('stream',False),bool):raise RequestError('stream must be a boolean.')
     stream_options=body.get('stream_options') or {}
     if not isinstance(stream_options,dict):raise RequestError('Invalid stream_options.')
@@ -211,3 +214,49 @@ class OutputFramer:
         if self.reasoning:result['reasoning_content']=self.reasoning
         if self.calls:result['tool_calls']=self.calls
         return result
+
+
+class Qwen4OutputFramer(OutputFramer):
+    """Interpret protocol markers only when their dedicated token IDs appear."""
+    def __init__(self,tokenizer,controls,eos,tools,emit=None,*,starts_in_reasoning=False):
+        super().__init__(tools,emit,starts_in_reasoning=starts_in_reasoning)
+        self.read_bytes=tokenizer.model.decode_single_token_bytes
+        self.controls={token:self.markers[marker] for marker,token in controls.items()
+                       if marker in self.markers}
+        self.controls[controls['</tool_call>']]='tool_end'
+        self.controls.update({token:'end' for token in eos})
+        self.decoder=codecs.getincrementaldecoder('utf8')('replace')
+        self.tool_body=[]
+
+    def _emit_text(self,value):
+        if self.mode=='tool':
+            self.tool_body.append(value)
+        else:
+            super()._emit_text(value)
+
+    def feed_tokens(self,tokens,final=False):
+        chunk=bytearray()
+        for token in tokens:
+            if self.mode=='end':break
+            mode=self.controls.get(token)
+            if mode is None:
+                chunk.extend(self.read_bytes(token))
+                continue
+            self._emit_text(self.decoder.decode(chunk,final=True))
+            chunk.clear()
+            self.decoder.reset()
+            if self.mode=='tool' and mode!='tool_end':
+                raise ToolCallError('Unexpected control token in tool call')
+            if mode=='tool_end':
+                if self.mode!='tool':raise ToolCallError('Unexpected tool-call terminator')
+                calls=openai_tool_calls(parse_tool_call_bodies([''.join(self.tool_body)],self.tools))
+                for call in calls:
+                    index=len(self.calls)
+                    self.calls.append(call)
+                    self.emit(dict(tool_calls=[dict(index=index,**call)]))
+                self.tool_body.clear()
+                self.mode='content'
+            else:
+                self.mode=mode
+        self._emit_text(self.decoder.decode(chunk,final=final))
+        if final and self.mode=='tool':raise ToolCallError('Model produced an incomplete tool call')

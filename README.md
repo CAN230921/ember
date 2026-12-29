@@ -6,6 +6,10 @@ An inference engine for **Qwen3.8 Flash Next** on **NVIDIA DGX Spark (GB10, SM12
 
 > **Status: 0.1.2, experimental.** Built for one model on one GPU. Test results are in [docs/VALIDATION.md](docs/VALIDATION.md); the full quality suite and four lanes at full 262K context have not been run yet.
 
+For NVIDIA FP4-Local, see the [GB10 W4A16 profile and validation notes](docs/QWEN4-FP4-LOCAL.md). It reads the original shards and supports a separate trial25 PEFT adapter, MTP and BF16 DFlash2.
+
+Qwen4-35B-A3B on GB10 also has an experimental native text profile for the Enntity NVFP4 checkpoint, with MTP and DFlash2 serving modes. See the [Qwen4 setup and validation scope](README.zh-CN.md#qwen4-35b-a3b-文本推理).
+
 ## Highlights
 
 | Area | What it does |

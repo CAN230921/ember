@@ -1,4 +1,4 @@
-"""Greedy learned MTP with one/two drafts and explicit target commit points."""
+"""Greedy learned MTP with one to three drafts and explicit target commit points."""
 import time
 import torch
 from .request_control import GenerationCancelled
@@ -15,10 +15,19 @@ def _token(logits,row=0):
     return int(logits[row].argmax())
 
 
+def validate_depth(engine, depth):
+    if depth == 3:
+        from .limits import VERIFY_ROWS
+        if VERIFY_ROWS < 4 or getattr(engine, 'config', {}).get('model_type') != 'qwen4_moe_text':
+            raise ValueError('Three drafts require Qwen4 and SPARK_VERIFY_ROWS >= 4')
+    elif depth not in (1, 2, 'adaptive'):
+        raise ValueError('Expected one/two drafts or adaptive depth')
+
+
 @torch.no_grad()
 def generate_mtp(engine,draft,prompt_ids,max_tokens,eos,prefill_chunk_size=None,low_sync=False,borrowed_graph_cache=False,on_tokens=None,prefix_cache=None,draft_tokens=1,should_cancel=None,on_progress=None):
     if max_tokens<1 or not prompt_ids:raise ValueError('Expected a prompt and positive token budget')
-    if draft_tokens not in (1,2,'adaptive'):raise ValueError('Expected one/two drafts or adaptive depth')
+    validate_depth(engine, draft_tokens)
     policy=None
     if draft_tokens=='adaptive':
         from .speculative_policy import AdaptiveDraftDepth
@@ -121,14 +130,15 @@ def generate_mtp(engine,draft,prompt_ids,max_tokens,eos,prefill_chunk_size=None,
         if proposal is None:raise RuntimeError('Missing learned MTP proposal')
         proposals=[proposal]
         depth=policy.depth() if policy is not None else draft_tokens
-        if depth==2 and remaining>=3 and proposal not in eos:
+        branch = draft_output
+        while len(proposals)<depth and remaining>=len(proposals)+2 and proposals[-1] not in eos:
             # This future is temporary. After target verification, advance
             # the original committed draft cache with true target features.
-            future=draft([proposal],draft_output.multi[-1:],draft_state)
-            proposals.append(draft_single(future))
+            branch=draft([proposals[-1]],branch.multi[-1:],branch.state)
+            proposals.append(draft_single(branch))
             stats['recursive_drafts']+=1
-            del future
             cancellation_point('decode_draft')
+        del branch
         verify_ids=[known]+proposals
         if borrowed_graph_cache:
             target,target_state,hidden=engine.verify_tokens(verify_ids,state,borrowed_graph_cache=True)

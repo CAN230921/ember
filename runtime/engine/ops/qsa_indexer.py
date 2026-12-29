@@ -174,19 +174,25 @@ def full_prefix(positions):
     return out
 
 
-def select(queries, compressed, positions):
-    from .native_kernels import qsa_topk
+def select(queries, compressed, positions, *, torch_topk=False):
     rows = queries.shape[0]
     columns = tr.cdiv(compressed.shape[0], 16)*16
     # Bound score workspace even when prefill has hundreds of thousands of rows.
     per_chunk = max(1, (128*1024*1024)//max(4*columns, 1))
     out = torch.empty(rows, 2051, device=queries.device, dtype=torch.int32)
-    workspace = torch.empty(1024*1024, device=queries.device, dtype=torch.uint8)
+    if not torch_topk:
+        from .native_kernels import qsa_topk
+        workspace = torch.empty(1024*1024, device=queries.device, dtype=torch.uint8)
     for start in range(0, rows, per_chunk):
         end = min(rows, start+per_chunk)
         q, pos = queries[start:end], positions[start:end]
         score, visible = scores(q, compressed, pos, columns)
-        blocks = torch.empty(end-start, 512, device=queries.device, dtype=torch.int32)
-        qsa_topk(score, visible, blocks, workspace, 512, columns)
+        if torch_topk:
+            blocks=torch.argsort(score,dim=-1,descending=True,stable=True)[:,:512].to(torch.int32)
+            ranks=torch.arange(512,device=queries.device,dtype=torch.int32)
+            blocks=torch.where(visible.reshape(-1,1)<=512,ranks,blocks).contiguous()
+        else:
+            blocks = torch.empty(end-start, 512, device=queries.device, dtype=torch.int32)
+            qsa_topk(score, visible, blocks, workspace, 512, columns)
         _expand[(end-start, tr.cdiv(2051, 256))](blocks, pos, out[start:end], 2051, 256)
     return out

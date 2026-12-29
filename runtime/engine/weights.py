@@ -20,6 +20,7 @@ class WeightStore:
         index_path = os.path.join(model_dir, "model.safetensors.index.json")
         self.weight_map = json.load(open(index_path))["weight_map"]
         self._handles = {}
+        self._cpu_handles = {}
 
     def _handle(self, fname: str):
         if fname not in self._handles:
@@ -35,6 +36,22 @@ class WeightStore:
         f = self.weight_map[name]
         h = self._handle(f)
         return h.get_tensor(name)
+
+    def _cpu_handle(self, filename: str):
+        if self.device == "cpu":
+            return self._handle(filename)
+        if filename not in self._cpu_handles:
+            self._cpu_handles[filename] = safe_open(
+                os.path.join(self.model_dir, filename), framework="pt", device="cpu"
+            )
+        return self._cpu_handles[filename]
+
+    def cpu_slice(self, name: str):
+        """Map the tensor on CPU so individual experts can be read on demand."""
+        return self._cpu_handle(self.weight_map[name]).get_slice(name)
+
+    def get_cpu(self, name: str) -> torch.Tensor:
+        return self._cpu_handle(self.weight_map[name]).get_tensor(name)
 
     def group(self, prefix: str) -> dict:
         out = {}

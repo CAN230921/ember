@@ -20,10 +20,10 @@ class PLERef(nn.Module):
         super().__init__()
         self.hidden=config['hidden_size']; self.count=config['hc_count']
         self.eps=config['rms_norm_eps']; self.dilation=config['ngram_size']
+        self.qwen4=config.get('model_type')=='qwen4_moe_text'
         for name,suffix in {'key':'key_proj.weight','value':'value_proj.weight',
             'norm_key':'norm_key.weight','norm_query':'norm_query.weight',
-            'norm_conv':'norm_conv.weight','conv':'conv1d.weight',
-            'embedding_scale':'ple_embedding.ngram_embedding.weight_scale'}.items():
+            'norm_conv':'norm_conv.weight','conv':'conv1d.weight'}.items():
             self.register_buffer(name,store.get(prefix+'.'+suffix))
         self.state_length=(self.conv.shape[-1]-1)*self.dilation
         base=prefix+'.ple_embedding'
@@ -31,6 +31,15 @@ class PLERef(nn.Module):
             ('layer_multipliers','ngram_heads_vocab_sizes','ngram_heads_offsets')]
         self.hasher=NGramHasher(*buffers,config['eos_token_id'])
         self.table=DiskPleTable(store.model_dir,base+'.ngram_embedding')
+        scale=(None if self.table.format=='bf16'
+               else store.get(base+'.ngram_embedding.weight_scale_2') if self.table.format=='nvfp4'
+               else store.get(base+'.ngram_embedding.weight_scale'))
+        if self.table.format=='nvfp4':
+            if (scale.numel()!=1 or scale.dtype!=torch.float32
+                    or not math.isfinite(scale.item()) or scale.item()<=0
+                    or self.table.width*2*len(self.hasher.sizes)!=self.key.shape[1]):
+                raise ValueError('Invalid NVFP4 PLE dimensions or global scale')
+        self.register_buffer('embedding_scale',scale)
         self._hint=None
 
     def hint_next_chunk(self, next_ids, next_context, expected_rows):
@@ -51,8 +60,23 @@ class PLERef(nn.Module):
     def core(self,hidden,embeddings,state=None,return_prefixes=False):
         if hidden.ndim!=2 or hidden.shape[-1]!=self.hidden*self.count:
             raise ValueError('Expected single-sequence HC residual rows')
+        if return_prefixes and getattr(self,'qwen4',False) and len(hidden)>1:
+            # Keep the PLE reduction and BF16 convolution boundaries at M=1
+            # while sharing the lookup. A rounded gate enters the live cache.
+            if len(embeddings)!=len(hidden):raise ValueError('PLE inputs must have matching token counts')
+            outputs,prefixes=[],[]
+            for row,embedding in zip(hidden.split(1),embeddings.split(1)):
+                output,state=self.core(row,embedding,state)
+                outputs.append(output)
+                prefixes.append(state)
+            return torch.cat(outputs),state,prefixes
         if embeddings.dtype==torch.float8_e4m3fn:
             embeddings=embeddings.to(hidden.dtype)*self.embedding_scale.to(hidden.dtype)
+        elif embeddings.dtype==torch.uint8 and self.table.format=='nvfp4':
+            from .qwen4_local import decode_nvfp4
+            width = self.table.width
+            raw = embeddings.unflatten(-1, (len(self.hasher.sizes),width+width//8))
+            embeddings = decode_nvfp4(raw[...,:width], raw[...,width:], self.embedding_scale).flatten(-2)
         elif embeddings.dtype==torch.uint8:   # INT4 g32 / ternary table rows
             embeddings=dequant_rows(embeddings,self.table.format,float(self.embedding_scale.float())).to(hidden.dtype)
         def project(weight):

@@ -1,4 +1,7 @@
-"""DFlash2 block drafter (incoai/Qwen3.8-Flash-Next-DFlash2) for single-lane speculative decoding.
+"""DFlash2 block drafter for Qwen3.8 Flash Next and Qwen4-35B-A3B.
+
+Qwen4 uses attention inputs at layers 20/24/28/32/36, from the preceding
+residuals 19/23/27/31/35. Target and draft share an unmodified output head.
 
 Draft-only: proposals are always verified by the target, so this module never changes emitted tokens.
 
@@ -22,6 +25,7 @@ import torch
 from torch.nn import functional as F
 
 LAYERS = (5, 15, 25, 35, 45)
+QWEN4_LAYERS = (19, 23, 27, 31, 35)
 # Replay propose/extend as CUDA graphs (static shapes: fixed block, full ring with a validity mask).
 DFLASH_GRAPH = os.environ.get('SPARK_DFLASH_GRAPH', '1') == '1'
 # Drafter projection weights: 'nvfp4' (E2M1 + E4M3 per-16 + FP32 global on fc and all attention/MLP
@@ -77,12 +81,48 @@ class DFlashContext:
         return min(self.written, self.window)
 
 
+def capture_feature(draft, index, value):
+    # Observers receive the pending residual at the *end* of decoder layer i.
+    # SGLang DFlash layer IDs map to attention inputs of i+1 in vLLM.
+    if getattr(draft, 'aux_source', 'hc_mean') == 'hc_mix':
+        following = draft.engine.layers[index+1]
+        if following.ple is not None:
+            raise ValueError('DFlash cannot reconstruct a PLE input from only the preceding residual')
+        hidden, block, injection = value
+        if block is None:
+            return following.attn_hc.mix(hidden)[1]
+        return following.attn_hc.combine_and_mix(hidden,block,injection)[1]
+    return draft.tap(*value)
+
+
+def qwen4_aux_source(cfg):
+    value = os.environ.get('SPARK_QWEN4_DFLASH_AUX') or cfg.get('aux_hidden_state') or 'hc_mix'
+    if value == 'block_input':
+        value = 'hc_mix'
+    if value not in ('hc_mean','hc_mix'):
+        raise ValueError('Unknown Qwen4 DFlash auxiliary feature source')
+    return value
+
+
 class DFlashDraft:
     def __init__(self, root, engine, block=5, device='cuda', head=None):
         from safetensors.torch import load_file
         root = Path(root)
         cfg = json.loads((root/'config.json').read_text()); dc = cfg['dflash_config']
-        if tuple(dc['target_layer_ids']) != LAYERS:
+        qwen4=getattr(engine,'config',{}).get('model_type')=='qwen4_moe_text'
+        self.target_layers=QWEN4_LAYERS if qwen4 else LAYERS
+        self.qwen4 = qwen4
+        self.aux_source = qwen4_aux_source(cfg) if qwen4 else 'hc_mean'
+        if qwen4:
+            if (cfg.get('architectures') != ['DFlash2DraftModel'] or cfg.get('hidden_size') != 2048
+                    or cfg.get('vocab_size') != engine.config.get('vocab_size')
+                    or cfg.get('num_hidden_layers') != 5 or cfg.get('head_dim') != 128
+                    or cfg.get('num_attention_heads') != 16 or cfg.get('num_key_value_heads') != 2
+                    or dc.get('block_size') != 8 or dc.get('conv_kernel_size') != 2
+                    or dc.get('selector_top_k') != 16 or dc.get('selector_rank') != 256
+                    or dc.get('mask_token_id') != 248077 or len(engine.layers) <= max(self.target_layers)+1):
+                raise ValueError('Expected a compatible Qwen4 35B BF16 DFlash2 configuration')
+        if tuple(dc['target_layer_ids']) != self.target_layers:
             raise ValueError('Unexpected DFlash target layers')
         self.W = {k: v.to(device) for k, v in load_file(str(root/'model.safetensors')).items()}
         cfg_nl = cfg['num_hidden_layers']
@@ -105,7 +145,8 @@ class DFlashDraft:
         self.head = head
         ids = getattr(head, 'vocab_ids', None)
         self.vocab_map = torch.tensor(list(ids), device=device, dtype=torch.long) if ids is not None else None
-        self.weights = DFLASH_WEIGHTS; self.fused = DFLASH_FUSED
+        self.weights = 'bf16' if qwen4 else DFLASH_WEIGHTS
+        self.fused = DFLASH_FUSED and torch.device(device).type == 'cuda'
         rows = self.NH//self.KVH*block   # tensor-core attention tile: GQA group x block rows, a power of two >= 16
         self.tile_attention = rows >= 16 and rows & (rows-1) == 0
         qd, kd = self.NH*self.D, self.KVH*self.D
@@ -125,7 +166,7 @@ class DFlashDraft:
         self.calls = 0; self.replays = 0
         self.mask_ids = torch.full((block-1,), self.MASK, device=device, dtype=torch.long)
         self.arange_b = torch.arange(block, device=device)
-        self.graph_ok = DFLASH_GRAPH
+        self.graph_ok = DFLASH_GRAPH and torch.device(device).type == 'cuda'
 
     # ---- shared math (bf16 storage, fp32 reductions; same as the teacher-forcing reference) ----
     def _rms(self, x, w):
@@ -195,11 +236,9 @@ class DFlashDraft:
         ctx = DFlashContext(self.NL, self.WINDOW, self.KVH, self.D, self.device, self.B); ctx.length = start
         return ctx
 
-    @staticmethod
-    def tap(hidden, block, injection, hc_count=4):
-        """Completed layer output, mean over HC streams -> [rows, 2560] bf16 (call inside the target observer)."""
-        from .ops.hyperconnection import hc_combine
-        done = hc_combine(hidden, block, injection, hc_count) if block is not None else hidden
+    def tap(self, hidden, block, injection, hc_count=4):
+        """Average the completed layer output across the target's HC streams."""
+        done = self.engine.layers[0].mlp_hc.combine(hidden,block,injection) if block is not None else hidden
         return done.float().unflatten(-1, (hc_count, done.shape[-1]//hc_count)).mean(-2).to(torch.bfloat16)
 
     def _extend_core(self, ctx, feats, start):
@@ -290,7 +329,12 @@ class DFlashDraft:
         from .ops.int8_head import ROW_LIMIT
         head = self.head if self.head is not None else self.engine.logits
         step = ROW_LIMIT if getattr(self.engine, 'head_backend', '') == 'sm121' else B-1
-        logits = torch.cat([head(final[a:a+step].contiguous()) for a in range(0, B-1, step)]).float()
+        if self.qwen4 and (self.head is None or self.head == self.engine.logits):
+            # Only the drafter may use a batched traversal of the full BF16 head.
+            # The target still applies its canonical one-row logits for verification.
+            logits = F.linear(final, self.engine.head_weight).float()
+        else:
+            logits = torch.cat([head(final[a:a+step].contiguous()) for a in range(0, B-1, step)]).float()
         vals_, cand = logits.topk(self.TOPK, -1)                                                   # [B-1, K]
         if self.vocab_map is not None: cand = self.vocab_map[cand]
         hp = self._lin(final, 'candidate_selector.hidden_projection.weight').float()

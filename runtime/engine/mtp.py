@@ -31,7 +31,8 @@ class MTPOutput:
 
 
 class MTPDraft(nn.Module):
-    def __init__(self,store,config,embedding,head,expert_backend='flashinfer',top_k=None,kv_backend='contiguous'):
+    def __init__(self,store,config,embedding,head,expert_backend='flashinfer',top_k=None,kv_backend='contiguous',
+                 *, attention_backend=None):
         super().__init__()
         self.config=config; self.head=head
         self.register_buffer('embedding',embedding,persistent=False)
@@ -39,13 +40,26 @@ class MTPDraft(nn.Module):
             self.register_buffer(name,store.get('mtp.'+name+'.weight'))
         count=config['hc_count']; eps=config['rms_norm_eps']
         base='mtp.layers.0'
-        self.attn_hc=GatedResidualRef.from_weight_store(store,base+'.attn_hyper_connection',count,eps,backend='triton')
-        self.mlp_hc=GatedResidualRef.from_weight_store(store,base+'.mlp_hyper_connection',count,eps,backend='triton')
-        self.attention=QSARef(store,base+'.self_attn',config,'sm121-native','triton',kv_backend)
+        qwen4=config.get('model_type')=='qwen4_moe_text'
+        hc_backend='torch' if qwen4 else 'triton'
+        self.attn_hc=GatedResidualRef.from_weight_store(store,base+'.attn_hyper_connection',count,eps,backend=hc_backend,qwen4=qwen4)
+        self.mlp_hc=GatedResidualRef.from_weight_store(store,base+'.mlp_hyper_connection',count,eps,backend=hc_backend,qwen4=qwen4)
+        attention_config=config
+        if qwen4:
+            mtp=config.get('mtp',{})
+            if mtp and (mtp.get('layer_types')!=['full_attention'] or not mtp.get('hybrid')):
+                raise ValueError('Unexpected Qwen4 MTP attention layout')
+            rope={**config['rope_parameters']}
+            if 'rope_theta' in mtp:rope['rope_theta']=mtp['rope_theta']
+            attention_config={**config,'rope_parameters':rope}
+        self.attention=QSARef(store,base+'.self_attn',attention_config,'torch' if qwen4 else 'sm121-native',
+                              attention_backend or ('torch' if qwen4 else 'triton'),kv_backend)
         self.moe=MTPMoE(store,base+'.mlp',config,expert_backend,top_k)
-        self.final_mixer=GatedResidualRef.from_weight_store(store,'mtp.hyper_connection_mixer',count,eps,False,'triton')
+        self.final_mixer=GatedResidualRef.from_weight_store(store,'mtp.hyper_connection_mixer',count,eps,False,hc_backend,qwen4=qwen4)
         self.schema_names=sorted(name for name in store.weight_map if name.startswith('mtp.'))
-        if len(self.schema_names)!=31:raise ValueError('Expected the verified 31-tensor MTP checkpoint')
+        expected = 29 + 9*config['num_experts'] if getattr(self.moe,'packed',None) is not None else 31
+        if len(self.schema_names)!=expected:
+            raise ValueError(f'Expected {expected} MTP tensors, got {len(self.schema_names)}')
 
     def fuse_inputs(self,input_ids,multi_hidden):
         return self.fuse_ids(torch.as_tensor(input_ids,device=self.embedding.device,dtype=torch.long),multi_hidden)

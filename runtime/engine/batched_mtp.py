@@ -13,7 +13,7 @@ from .continuous_mtp import ContinuousMTPRunner
 from .draft_head import select_draft
 from .limits import VERIFY_ROWS
 from .speculative_policy import DeepDraftDepth, DraftSourceChooser
-from .dflash_draft import DFlashDraft, LAYERS as DFLASH_LAYERS
+from .dflash_draft import capture_feature, DFlashDraft, LAYERS as DFLASH_LAYERS
 from .model import ForwardHidden
 
 PAD_RAGGED = os.environ.get('SPARK_MTP_PAD', '0') == '1'
@@ -83,6 +83,10 @@ class BatchedMTPRunner(ContinuousMTPRunner):
         self.dflash = (DFlashDraft(DFLASH_DIR, self.engine, DFLASH_BLOCK,
                                    head=getattr(self.draft, 'head', None) if DFLASH_COMPACT_HEAD else None)
                        if DFLASH_DIR else None)
+
+    @property
+    def dflash_layers(self):
+        return getattr(self.dflash,'target_layers',DFLASH_LAYERS)
 
     def snapshot(self):
         return dict(enabled=True, target=self.batch_target.snapshot(), draft_calls=self.batch_draft.calls,
@@ -164,7 +168,10 @@ class BatchedMTPRunner(ContinuousMTPRunner):
                 proposals = [] if single or source == 'dflash' else [session.proposal]
                 if not single and source != 'dflash' and (session.proposal is None or session.draft_multi is None):
                     raise RuntimeError('Missing learned MTP proposal')
-                if deep:
+                fixed_three = not single and session.draft_tokens == 3
+                if fixed_three:
+                    depth = 3
+                elif deep:
                     if getattr(session, 'deep_policy', None) is None:
                         session.deep_policy = DeepDraftDepth(VERIFY_ROWS-1, row_cost=DRAFT_ROW_COST)
                     depth = session.deep_policy.depth()
@@ -209,7 +216,7 @@ class BatchedMTPRunner(ContinuousMTPRunner):
                     plans[i]['proposals'] = take; plans[i]['source'] = 'dflash'
                     session.stats['dflash_steps'] = session.stats.get('dflash_steps', 0)+1
                     continue
-                if deep:
+                if deep or fixed_three:
                     # Chain disposable MTP drafts; the committed draft state is never mutated.
                     multi, dstate, last = session.draft_multi, session.draft_state, proposals[0]
                     while len(proposals) < depth and remaining >= len(proposals)+2 and last not in session.eos:
@@ -267,15 +274,15 @@ class BatchedMTPRunner(ContinuousMTPRunner):
                     observer = None
                     if self.dflash is not None and any(getattr(sessions[i], 'dflash_ctx', None) is not None for i in indices):
                         group_taps = {}
-                        def observer(index, value, _taps=group_taps, _tap=self.dflash.tap):
-                            if isinstance(index, int) and index in DFLASH_LAYERS: _taps[index] = _tap(*value)
+                        def observer(index, value, _taps=group_taps, _draft=self.dflash):
+                            if isinstance(index, int) and index in self.dflash_layers: _taps[index] = capture_feature(_draft,index,value)
                     outputs = self.batch_target.verify(ids, [sessions[i].state for i in indices],
                                                        *(() if observer is None else (observer,)))
                     if observer is not None:
                         offset = 0
                         for i, lane_ids in zip(indices, ids):
                             if getattr(sessions[i], 'dflash_ctx', None) is not None:
-                                taps[i] = {l: group_taps[l][offset:offset+len(lane_ids)] for l in DFLASH_LAYERS}
+                                taps[i] = {l: group_taps[l][offset:offset+len(lane_ids)] for l in self.dflash_layers}
                             offset += len(lane_ids)
                     if padded:
                         outputs = [(logits[:padded[i]], state, trim_hidden(hidden, padded[i]))
@@ -284,8 +291,8 @@ class BatchedMTPRunner(ContinuousMTPRunner):
                     i = indices[0]; session = sessions[i]; observer = None
                     if self.dflash is not None and getattr(session, 'dflash_ctx', None) is not None:
                         taps[i] = lane_taps = {}
-                        def observer(index, value, _taps=lane_taps, _tap=self.dflash.tap):
-                            if isinstance(index, int) and index in DFLASH_LAYERS: _taps[index] = _tap(*value)
+                        def observer(index, value, _taps=lane_taps, _draft=self.dflash):
+                            if isinstance(index, int) and index in self.dflash_layers: _taps[index] = capture_feature(_draft,index,value)
                     extra = () if observer is None else (observer,)
                     if plans[i]['single']:
                         outputs = [self.engine(plans[i]['ids'], session.state, *extra, return_hidden=True, owned_graph_cache=True)]
@@ -336,7 +343,7 @@ class BatchedMTPRunner(ContinuousMTPRunner):
                         state = state.prefixes[len(emitted)-1]
                     session.accept(emitted, materialize_views(state))
                     if i in taps and getattr(session, 'dflash_ctx', None) is not None:
-                        self.dflash.push(session.dflash_ctx, torch.cat([taps[i][l][:len(emitted)] for l in DFLASH_LAYERS], -1))
+                        self.dflash.push(session.dflash_ctx, torch.cat([taps[i][l][:len(emitted)] for l in self.dflash_layers], -1))
                     plan.update(batch_size=len(indices), rows=len(plan['ids']), emitted=len(emitted),
                                 first_accepted=first_accepted, accepted=accepted,
                                 matched=None if plan['single'] else matched)

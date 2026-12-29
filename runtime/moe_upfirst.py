@@ -18,7 +18,7 @@
 """SM120/SM121 routed-expert MoE with NVFP4 activations and NVFP4 expert weights.
 
 Weights are read in place from the canonical NVFP4 storage shared with the
-W4A16 kernels in ``moe_nvfp4_w4a16``: packed E2M1 nibbles (``[gate; up]`` rows
+W4A16 kernels in ``moe_nvfp4_w4a16``: packed E2M1 nibbles (``[up; gate]`` rows
 for SwiGLU), 128x4-swizzled E4M3 block scales and a per-expert FP32 global
 scale. Nothing is repacked.
 
@@ -73,7 +73,7 @@ ALIGN_ROUNDING = True
 
 
 @triton.jit
-def _ordered_finalize(PART, WEIGHT, IDS, OUT, H: tl.constexpr, TOPK: tl.constexpr,
+def _ordered_finalize(PART, WEIGHT, IDS, OUT, H: tl.constexpr, E: tl.constexpr, TOPK: tl.constexpr,
                       BLOCK: tl.constexpr):
     token = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -81,7 +81,7 @@ def _ordered_finalize(PART, WEIGHT, IDS, OUT, H: tl.constexpr, TOPK: tl.constexp
     for slot in range(TOPK):
         expert = tl.load(IDS + token * TOPK + slot)
         value = tl.load(PART + (token * TOPK + slot) * H + col,
-                        mask=(col < H) & (expert >= 0) & (expert < 512), other=0).to(tl.float32)
+                        mask=(col < H) & (expert >= 0) & (expert < E), other=0).to(tl.float32)
         weight = tl.load(WEIGHT + token * TOPK + slot)
         acc = tl.fma(weight, value, acc)
     tl.store(OUT + token * H + col, acc, mask=col < H)
@@ -184,7 +184,7 @@ def _sf_mma_layout(rows, TK, stages):
     )
 
 
-def _build(T, H, I, N13, E, TOPK, swiglu):
+def _build(T, H, I, N13, E, TOPK, swiglu, split_w13_scales=False):
     align_rounding = ALIGN_ROUNDING
     P = T * TOPK
     # Rows per expert average P/E (about 20 for a 1024-token prefill with 512
@@ -1030,10 +1030,15 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                             acc,
                         )
 
-                if cutlass.const_expr(align_rounding):
-                    scale = mGsW[e]
+                if cutlass.const_expr(fuse and split_w13_scales):
+                    scale = mGsW[e * 2]
+                    gate_scale = mGsW[e * 2 + 1]
                 else:
-                    scale = mGsW[e] / mGsA[0]
+                    scale = mGsW[e]
+                    gate_scale = scale
+                if cutlass.const_expr(not align_rounding):
+                    scale = scale / mGsA[0]
+                    gate_scale = gate_scale / mGsA[0]
                 if cutlass.const_expr(fuse):
                     MN = BN // 32
                     VM = (BM * BN // NTHR) // MN
@@ -1042,7 +1047,7 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                         # Read the frozen resident [up; gate] bank in place.
                         # This changes only which accumulator is gate/up;
                         # no expert codes or scale bytes are copied/requantized.
-                        gv = acc[i + 2 * VM] * scale
+                        gv = acc[i + 2 * VM] * gate_scale
                         uv = acc[i] * scale
                         if cutlass.const_expr(align_rounding):
                             gv = gv.to(BF16).to(F32)
@@ -1242,13 +1247,13 @@ def _check_shape(H: int, I: int, N13: int) -> None:
         )
 
 
-def _entry(T, H, I, N13, E, TOPK, dev):
+def _entry(T, H, I, N13, E, TOPK, dev, split_w13_scales=False):
     _check_shape(H, I, N13)
-    key = (dev, T, H, I, N13, E, TOPK, ALIGN_ROUNDING)
+    key = (dev, T, H, I, N13, E, TOPK, ALIGN_ROUNDING, split_w13_scales)
     entry = _COMPILED.get(key)
     if entry is None:
         swiglu = N13 == 2 * I
-        prog, meta = _build(T, H, I, N13, E, TOPK, swiglu)
+        prog, meta = _build(T, H, I, N13, E, TOPK, swiglu, split_w13_scales)
         P, PA, WMAX = meta["P"], meta["PA"], meta["WMAX"]
         shapes = (
             ((P,), torch.int32),  # token of each expert-major pair
@@ -1275,6 +1280,8 @@ def allocate_workspace(
     top_k: int,
     is_gated: bool,
     device: torch.device,
+    *,
+    split_w13_scales: bool = False,
 ) -> list[torch.Tensor]:
     """Scratch for one ``run_moe_w4a4`` token count.
 
@@ -1290,6 +1297,7 @@ def allocate_workspace(
         num_experts,
         top_k,
         torch.device(device),
+        split_w13_scales,
     )
     return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in shapes]
 
@@ -1317,10 +1325,11 @@ def run_moe_w4a4(
         topk_ids: int32 ``[T, TOPK]`` expert ids; slots with an id outside
             ``[0, E)`` contribute nothing.
         topk_weights: FP32 ``[T, TOPK]`` router weights.
-        w13: uint8 ``[E, N13, H/2]``; ``N13 == 2*I`` is SwiGLU with gate rows
+        w13: uint8 ``[E, N13, H/2]``; ``N13 == 2*I`` is SwiGLU with up rows
             first, ``N13 == I`` is ReLU2.
         w13_sf: E4M3 ``[E, pad128(N13), pad4(H/16)]`` 128x4-swizzled scales.
-        w13_gs: FP32 ``[E]`` global scales.
+        w13_gs: FP32 ``[E]`` or SwiGLU ``[E, 2]`` in [up, gate] order.
+            With ALIGN_ROUNDING, values are precomputed weight × input scales.
         w2, w2_sf, w2_gs: the same for the ``[E, H, I/2]`` down projection.
         a13_gs: FP32 one-element activation global scale of the GEMM1 input
             (the quantization multiplier, i.e. ``1 / input_scale``).
@@ -1343,14 +1352,17 @@ def run_moe_w4a4(
         w2_sf.shape
     ) != (E, pad(H, 128), pad(I // 16, 4)):
         raise ValueError("w13_sf / w2_sf must be [E, pad128(rows), pad4(K/16)].")
-    entry = _entry(T, H, I, N13, E, TOPK, dev)
+    split_w13_scales = w13_gs.shape == (E, 2) and N13 == 2 * I
+    if (w13_gs.shape != (E,) and not split_w13_scales) or w2_gs.shape != (E,):
+        raise ValueError("Expected one FP32 scale per expert or separate SwiGLU up/gate scales.")
+    entry = _entry(T, H, I, N13, E, TOPK, dev, split_w13_scales)
     prog, shapes, compiled = entry
     if compiled is None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "SM12x W4A4 MoE must be compiled for this shape before graph capture."
         )
     if workspace is None:
-        workspace = allocate_workspace(T, H, I, E, TOPK, N13 == 2 * I, dev)
+        workspace = [torch.empty(shape, dtype=dtype, device=dev) for shape, dtype in shapes]
     elif [tuple(t.shape) for t in workspace] != [s for s, _ in shapes]:
         raise ValueError("workspace was allocated for a different shape.")
     pt, pw, wk, mt, aq1, sf1, hb, aq2, sf2, partials = workspace
@@ -1361,7 +1373,7 @@ def run_moe_w4a4(
         hidden_states,
         w13.reshape(-1),
         w13_sf.view(torch.uint8).reshape(-1).view(torch.int32),
-        w13_gs,
+        w13_gs.reshape(-1),
         w2.reshape(-1),
         w2_sf.view(torch.uint8).reshape(-1).view(torch.int32),
         w2_gs,
@@ -1389,6 +1401,6 @@ def run_moe_w4a4(
         entry[2] = compiled
     compiled(*args)
     _ordered_finalize[(T, triton.cdiv(H, 256))](
-        partials, topk_weights, topk_ids, out, H, TOPK, 256,
+        partials, topk_weights, topk_ids, out, H, E, TOPK, 256,
     )
     return out

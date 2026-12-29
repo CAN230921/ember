@@ -19,7 +19,7 @@ def clone_state(value,memo=None):
     if isinstance(value,torch.Tensor):result=value.clone()
     elif isinstance(value,PagedKV):
         # KV pages are immutable by contract; open pages use copy-on-write.
-        result=PagedKV(value._pages,value.block_table.clone(),value.length,value.block_size)
+        result=type(value)(value._pages,value.block_table.clone(),value.length,value.block_size)
     elif isinstance(value,list):result=[clone_state(item,memo) for item in value]
     elif isinstance(value,tuple):result=tuple(clone_state(item,memo) for item in value)
     elif isinstance(value,dict):result={key:clone_state(item,memo) for key,item in value.items()}

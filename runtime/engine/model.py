@@ -1,4 +1,4 @@
-"""Single-sequence 48-layer greedy engine for the mixed GB10 checkpoint.
+"""Single-sequence greedy engine for the mixed GB10 and Qwen4 checkpoints.
 
 Runtime uses torch/FlashInfer plus this repository, never a vLLM model runner.
 GDN prefill uses vendored FLA; ordinary decode uses specialized Triton kernels.
@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from .limits import VERIFY_WIDTHS
 from torch import nn
+from torch.nn import functional as F
 from .decoder import DecoderLayerRef
 from .ops.hyperconnection import GatedResidualRef
 from .ops.m0_refs import gptq_int8_dequant
@@ -36,10 +37,31 @@ class ForwardHidden:
 
 
 class GreedyEngineRef(nn.Module):
-    def __init__(self,store,config,activation_backend='sm121-cutlass',expert_cache_size=4,hc_backend='triton',gdn_backend='kernels',expert_backend='torch',head_backend='torch',resident_experts=False,qsa_backend='torch',router_backend='torch',moe_finalize='fused',graph_decode=False,hc_projection_backend='torch',graph_verify=False,kv_backend='contiguous'):
+    def __init__(self,store,config,activation_backend='sm121-cutlass',expert_cache_size=4,hc_backend='triton',gdn_backend='kernels',expert_backend='torch',head_backend='torch',resident_experts=False,qsa_backend='torch',router_backend='torch',moe_finalize='fused',graph_decode=False,hc_projection_backend='torch',graph_verify=False,kv_backend='contiguous',qwen4_target_batch=False):
         super().__init__()
         self.config=config; self.store=store
-        if graph_decode and not (resident_experts and activation_backend=='sm121-native'
+        qwen4 = config.get('model_type') == 'qwen4_moe_text'
+        if qwen4_target_batch and (not qwen4 or activation_backend!='mxfp8'):
+            raise ValueError('Qwen4 batched verification requires native MXFP8')
+        self.row_exact_verification=qwen4 and not qwen4_target_batch
+        if qwen4 and (
+            activation_backend not in ('torch','mxfp8')
+            or gdn_backend not in ('torch','kernels') or qsa_backend not in ('torch','triton')
+            or any(backend!='torch' for backend in (hc_backend,head_backend,router_backend,hc_projection_backend))
+            or expert_backend not in ('torch','w4a4','w4a16')
+            or resident_experts or graph_verify
+        ):
+            raise ValueError('Qwen4 uses the torch reference path (engine.run_qwen4)')
+        if qwen4 and (expert_backend=='w4a4' or activation_backend=='mxfp8'
+                       or gdn_backend=='kernels' or qsa_backend=='triton'):
+            device = torch.device(store.device)
+            if (device.type!='cuda' or not torch.cuda.is_available()
+                    or torch.cuda.get_device_capability(device)!=(12,1)):
+                raise ValueError('The Qwen4 native profile requires an SM121 CUDA device')
+        if qwen4 and graph_decode and (activation_backend!='mxfp8' or expert_backend not in ('w4a4','w4a16')
+                                      or gdn_backend!='kernels'):
+            raise ValueError('Qwen4 CUDA graphs require its native profile')
+        if not qwen4 and graph_decode and not (resident_experts and activation_backend=='sm121-native'
                 and expert_backend=='flashinfer' and router_backend=='native'
                 and moe_finalize=='deterministic' and gdn_backend=='kernels' and hc_backend=='triton'):
             raise ValueError('Graph decode requires the resident native deterministic kernel configuration')
@@ -54,19 +76,24 @@ class GreedyEngineRef(nn.Module):
         self.layers=nn.ModuleList()
         for index in range(config['num_hidden_layers']):
             self.layers.append(DecoderLayerRef(store,config,index,activation_backend,hc_backend,gdn_backend,expert_backend,qsa_backend,router_backend,moe_finalize,hc_projection_backend,kv_backend))
-            self.layers[-1].moe.cache_size=expert_cache_size
+            if not qwen4:
+                self.layers[-1].moe.cache_size=expert_cache_size
             if resident_experts:
                 self.layers[-1].moe.preload_experts()
             print('ENGINE_LAYER_LOADED',index,flush=True)
         self.final_mixer=GatedResidualRef.from_weight_store(store,
-            'model.language_model.hyper_connection_mixer',config['hc_count'],config['rms_norm_eps'],False,hc_backend,hc_projection_backend)
+            'model.language_model.hyper_connection_mixer',config['hc_count'],config['rms_norm_eps'],False,hc_backend,hc_projection_backend,qwen4=qwen4)
         self.head_name='lm_head'
-        if self.head_name+'.qweight' not in store.weight_map:
-            names=[name[:-8] for name in store.weight_map if name.endswith('lm_head.qweight')]
-            if len(names)!=1:raise ValueError('Expected one GPTQ output head')
-            self.head_name=names[0]
-        for name in ('qweight','qzeros','scales'):
-            self.register_buffer('head_'+name,store.get(self.head_name+'.'+name))
+        if qwen4:
+            from .ops.qwen4_weights import dense_weight
+            self.register_buffer('head_weight',dense_weight(store,'lm_head'))
+        else:
+            if self.head_name+'.qweight' not in store.weight_map:
+                names=[name[:-8] for name in store.weight_map if name.endswith('lm_head.qweight')]
+                if len(names)!=1:raise ValueError('Expected one GPTQ output head')
+                self.head_name=names[0]
+            for name in ('qweight','qzeros','scales'):
+                self.register_buffer('head_'+name,store.get(self.head_name+'.'+name))
         # Capture contiguous GDN runs. QSA selection and disk PLE remain
         # explicit boundaries; their CPU work must finish before replay.
         index=0
@@ -89,6 +116,10 @@ class GreedyEngineRef(nn.Module):
                     verify_replays={str(key):block.replays for key,block in self._verify_graphs.items()})
 
     def logits(self,hidden,chunk=4096):
+        if self.config.get('model_type') == 'qwen4_moe_text':
+            if len(hidden)==1:
+                return F.linear(hidden,self.head_weight).float()
+            return torch.cat([F.linear(row,self.head_weight) for row in hidden.split(1)]).float()
         if self.head_backend=='sm121':
             from .ops.int8_head import packed_head
             return packed_head(hidden,self.head_qweight,self.head_scales).float()
@@ -196,6 +227,31 @@ class GreedyEngineRef(nn.Module):
 
     def verify_tokens(self,input_ids,state,observer=None,borrowed_graph_cache=False,lazy_prefixes=False):
         """Verify one to three sequential tokens and retain each commit point."""
+        if getattr(self,'row_exact_verification',False):
+            if borrowed_graph_cache or not state.tokens or len(input_ids) not in VERIFY_WIDTHS:
+                raise ValueError('Invalid Qwen4 verification prefix')
+            branch=EngineState(list(state.layers),list(state.tokens))
+            logits,multi,sampled,prefixes=[],[],[],[]
+            observed={}
+            layer_filter = getattr(observer, 'layer_filter', None)
+            def collect(index,payload):
+                if layer_filter is not None and index not in layer_filter:
+                    return
+                if self.graph_decode:
+                    # The next replay can overwrite intermediate graph outputs.
+                    payload=tuple(item.clone() if item is not None else None for item in payload)
+                observed.setdefault(index,[]).append(payload)
+            for token in input_ids:
+                out,branch,hidden=self([token],branch,collect if observer else None,
+                                       return_hidden=True,owned_graph_cache=True)
+                logits.append(out); multi.append(hidden.multi); sampled.append(hidden.sampled)
+                prefixes.append(EngineState(list(branch.layers),list(branch.tokens)))
+            if observer is not None:
+                for index,rows in observed.items():
+                    observer(index,tuple(None if rows[0][i] is None else torch.cat([row[i] for row in rows])
+                                         for i in range(len(rows[0]))))
+            branch.prefixes=prefixes
+            return torch.cat(logits),branch,ForwardHidden(torch.cat(multi),torch.cat(sampled))
         # lazy_prefixes: graph prefix banks come back as replay-buffer views (GDNState.graph_view); the caller
         # must materialize the committed prefix (batch_mtp_model.materialize_views) before any graph replays again.
         return self(input_ids,state,observer,return_hidden=True,return_prefixes=True,borrowed_graph_cache=borrowed_graph_cache,
@@ -222,6 +278,9 @@ class GreedyEngineRef(nn.Module):
         return verify_tree_reference(self,tree,state)
 
     def verify_tree(self,tree,state,observer=None):
+        if getattr(self,'row_exact_verification',False):
+            from .tree_verification import verify_tree_reference
+            return verify_tree_reference(self,tree,state,observer)
         """Opt-in eager unique-node tree prototype; existing serving is unchanged."""
         from .tree_model import verify_tree
         return verify_tree(self,tree,state,observer)

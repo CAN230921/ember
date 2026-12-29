@@ -81,7 +81,8 @@ class GreedyBatchRunner:
     def __init__(self, engine, cache, *, graph_decode=True):
         self.engine = engine
         self.cache = cache
-        self.batch = BatchEngine(engine, graph_decode=graph_decode)
+        self.batch = (None if getattr(engine,'config',{}).get('model_type')=='qwen4_moe_text'
+                      else BatchEngine(engine, graph_decode=graph_decode))
         self.batch_selector = GreedySelector()
 
     @torch.no_grad()
@@ -125,18 +126,19 @@ class GreedyBatchRunner:
     def decode(self, sessions):
         if not 1 <= len(sessions) <= 2 or any(s.phase != 'decode' for s in sessions):
             raise ValueError('Expected one/two decode-ready independent sessions')
-        if len(sessions) == 2:
+        if len(sessions)==2 and self.batch is not None:
             logits, states = self.batch.decode([s.generated[-1] for s in sessions],
                                                [s.state for s in sessions])
             tokens = self.batch_selector(logits)
             for session in sessions:
                 session.batch_steps += 1
         else:
-            session = sessions[0]
-            logits, state = self.engine([session.generated[-1]], session.state, owned_graph_cache=True)
-            states = [state]
-            tokens = session.selector(logits)
-            session.single_steps += 1
+            states,tokens=[],[]
+            for session in sessions:
+                logits,state=self.engine([session.generated[-1]],session.state,owned_graph_cache=True)
+                states.append(state)
+                tokens.append(session.selector(logits)[0])
+                session.single_steps+=1
         # Consume both logits and commit both private states before callbacks.
         # Batch graph snapshots own banks; M1 explicitly requests owned banks.
         for session, token, state in zip(sessions, tokens, states):

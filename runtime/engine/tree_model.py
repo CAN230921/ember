@@ -52,25 +52,38 @@ def attention_nodes(layer,mixed,positions,tree,initial,start,tree_parents=None):
             cores.append(core);states.append(state)
         return attention.out_linear(torch.cat(cores)),states
     q,k,v,gate=attention.project(mixed,positions)
-    packed=pack_kv(k,v)
+    bf16=getattr(attention,'bf16_cache',False)
+    packed=torch.cat((k,v),-1) if bf16 else pack_kv(k,v)
     for node,parent in enumerate(tree.parents):
         previous=initial if parent==-1 else states[parent]
         position=start+len(tree.path(node))-1
         indices,state=attention.index(mixed[node:node+1],positions[node:node+1],previous,
             position_start=position,return_prefixes=False)
-        state.packed=append_kv(previous.packed,packed[node:node+1],attention.kv_backend,False)
-        if attention.attention_backend=='triton':
+        if bf16:
+            state.packed=append_kv(previous.packed,packed[node:node+1],attention.kv_backend)
+            if attention.attention_backend=='triton':
+                from .ops.qsa_bf16_triton import sparse_attention as bf16_kernel
+                core=bf16_kernel(q[node:node+1],state.packed,indices,position)
+            else:
+                from .ops.qsa_attention import sparse_attention_bf16
+                core=sparse_attention_bf16(q[node:node+1],state.packed,indices)
+        elif attention.attention_backend=='triton':
+            state.packed=append_kv(previous.packed,packed[node:node+1],attention.kv_backend,False)
             from .ops.qsa_triton import sparse_attention
             core=sparse_attention(q[node:node+1].contiguous(),state.packed,indices,
                 prefill_mode=getattr(attention,'prefill_mode','packed'),verify=True)
         else:
+            state.packed=append_kv(previous.packed,packed[node:node+1],attention.kv_backend,False)
             from .ops.qsa_attention import sparse_attention
             core=sparse_attention(q[node:node+1],state.packed,indices)
         cores.append(core);states.append(state)
     gated=torch.cat(cores).flatten(1)*torch.sigmoid(gate)
     from .ops.fp8 import linear
-    output=(F.linear(gated,attention.out) if attention.out_scale is None else
-        linear(gated,attention.out,attention.out_scale,attention.activation_backend))
+    if bf16:
+        output=attention.projection(gated,attention.out,attention.out_scale)
+    else:
+        output=(F.linear(gated,attention.out) if attention.out_scale is None else
+            linear(gated,attention.out,attention.out_scale,attention.activation_backend))
     return output,states
 
 
@@ -94,7 +107,8 @@ def verify_tree(engine,tree,state,observer=None):
     device=engine.embedding.device
     tokens=torch.tensor(tree.tokens,device=device,dtype=torch.long)
     positions=torch.tensor(tree.positions(start),device=device,dtype=torch.long)
-    kernel=getattr(engine,'tree_gdn_kernel',os.environ.get('SPARK_TREE_GDN_KERNEL')=='1')
+    qwen4=engine.config.get('model_type')=='qwen4_moe_text'
+    kernel=not qwen4 and getattr(engine,'tree_gdn_kernel',os.environ.get('SPARK_TREE_GDN_KERNEL')=='1')
     parents=torch.tensor(tree.parents,device=device,dtype=torch.int32) if kernel else None
     pending=(engine.embedding[tokens].repeat(1,engine.config['hc_count']),None,None)
     node_layers=[[] for _ in tree.tokens]
@@ -113,7 +127,7 @@ def verify_tree(engine,tree,state,observer=None):
             residual,mixed,injection=layer.attn_hc.combine_and_mix(hidden,block,injection,True)
         attention,states=attention_nodes(layer,mixed,positions,tree,base.attention,start,parents)
         residual,mixed,injection=layer.mlp_hc.combine_and_mix(residual,attention,injection,True)
-        pending=(residual,layer.moe(mixed,preserve_rows=True),injection)
+        pending=(residual,layer.moe(mixed,preserve_rows=getattr(layer.moe,'w4a4',None) is None),injection)
         if observer is not None:observer(index,pending)
         for node,(att,pl) in enumerate(zip(states,ple)):
             node_layers[node].append(DecoderState(att,pl))

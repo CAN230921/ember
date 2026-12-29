@@ -112,7 +112,8 @@ def head_rows(head, hidden):
 
 def target_moe_rows(moe, x, sections):
     if getattr(moe, 'expert_backend', None) != 'flashinfer':
-        # CPU/reference models keep their ordinary expert implementation.
+        if getattr(moe,'w4a4',None) is not None or getattr(moe,'w4a16',None) is not None:
+            return moe(x,batch_verify=True)
         return moe(x, preserve_rows=True)
     routes = route_rows(moe, x, sections)
     weights, ids = [torch.cat([r[i] for r in routes]) for i in (0, 1)]
@@ -136,7 +137,8 @@ def target_moe_rows(moe, x, sections):
 
 def qsa_rows(attention, x, positions, states, sections, capture):
     q, k, v, gate = attention.project(x, positions)
-    packed = pack_kv(k, v)
+    bf16=getattr(attention,'bf16_cache',False)
+    packed = torch.cat((k,v),-1) if bf16 else pack_kv(k, v)
     cores, updated, prefixes = [], [], []
     for previous, section in zip(states, sections):
         if previous is None:
@@ -144,14 +146,23 @@ def qsa_rows(attention, x, positions, states, sections, capture):
         indexed = attention.index(x[section], positions[section], previous,
                                   position_start=previous.length, return_prefixes=capture)
         indices, state = indexed[:2]
-        state.packed = append_kv(previous.packed, packed[section], attention.kv_backend)
-        if attention.attention_backend == 'triton':
+        if bf16:
+            state.packed=append_kv(previous.packed,packed[section],attention.kv_backend)
+            if attention.attention_backend=='triton':
+                from .ops.qsa_bf16_triton import sparse_attention as kernel_bf16
+                core=kernel_bf16(q[section],state.packed,indices,previous.length)
+            else:
+                from .ops.qsa_attention import sparse_attention_bf16
+                core=sparse_attention_bf16(q[section],state.packed,indices)
+        elif attention.attention_backend == 'triton':
+            state.packed = append_kv(previous.packed, packed[section], attention.kv_backend)
             from .ops.qsa_triton import sparse_attention as kernel
             # verify=capture: a verified lane keeps the ordinary decode split boundaries up to VERIFY_ROWS
             # rows, as single-lane verify_tokens does (lanes > 3 rows otherwise took the wide-tail profile).
             core = kernel(q[section].contiguous(), state.packed, indices,
                           prefill_mode=getattr(attention, 'prefill_mode', 'packed'), verify=capture)
         else:
+            state.packed = append_kv(previous.packed, packed[section], attention.kv_backend)
             core = sparse_attention(q[section], state.packed, indices)
         cores.append(core); updated.append(state)
         if capture:
@@ -160,8 +171,11 @@ def qsa_rows(attention, x, positions, states, sections, capture):
                 prefix.packed = state.packed[:previous.length+i]
             prefixes.append(lane)
     gated = torch.cat(cores).flatten(1)*torch.sigmoid(gate)
-    output = (F.linear(gated, attention.out) if attention.out_scale is None else
-              linear(gated, attention.out, attention.out_scale, attention.activation_backend))
+    if bf16:
+        output=attention.projection(gated,attention.out,attention.out_scale)
+    else:
+        output = (F.linear(gated, attention.out) if attention.out_scale is None else
+                  linear(gated, attention.out, attention.out_scale, attention.activation_backend))
     return output, updated, prefixes
 
 
@@ -177,12 +191,15 @@ class BatchMTPModel:
         self.calls = self.token_rows = 0
 
     def snapshot(self):
+        qwen4=getattr(self.engine,'config',{}).get('model_type')=='qwen4_moe_text'
+        row_exact=getattr(self.engine,'row_exact_verification',False)
         return dict(calls=self.calls, token_rows=self.token_rows, graph_enabled=self.graph,
+                    row_exact_verification=row_exact,
                     graph_blocks=len(self.graphs), graph_replays=sum(g.replays for g in self.graphs.values()),
-                    max_batch=4, max_time=3, head_row_limit=3,
+                    max_batch=4, max_time=VERIFY_ROWS if qwen4 else 3, head_row_limit=1 if qwen4 else 3,
                     retained_graph_layouts=len(self.layouts), max_graph_layouts=self.max_graph_layouts,
                     eager_layout_fallbacks=self.eager_layout_fallbacks,
-                    new_moe_rows='vendor_nonfused_heuristic')
+                    new_moe_rows=('per_row' if row_exact else 'sm121_nvfp4') if qwen4 else 'vendor_nonfused_heuristic')
 
     def layer(self, index, pending, states, sections, positions=None, ids=None, contexts=None):
         layer = self.engine.layers[index]
@@ -242,6 +259,20 @@ class BatchMTPModel:
             raise ValueError('Context exceeds actual checkpoint override')
         if any(type(t) is not int or not 0 <= t < cfg['vocab_size'] for ids in input_ids for t in ids):
             raise ValueError('Token is outside checkpoint vocabulary')
+        if getattr(self.engine,'row_exact_verification',False):
+            lane_outputs=[]
+            observations={}
+            def collect(index,payload):
+                observations.setdefault(index,[]).append(payload)
+            for ids,state in zip(input_ids,states):
+                lane_outputs.append(self.engine.verify_tokens(ids,state,observer=collect if observer else None))
+            if observer is not None:
+                for index,rows in observations.items():
+                    observer(index,tuple(None if rows[0][i] is None else torch.cat([row[i] for row in rows])
+                                         for i in range(len(rows[0]))))
+            self.calls+=1
+            self.token_rows+=sum(lengths)
+            return lane_outputs
         device = self.engine.embedding.device
         positions = torch.tensor([p for start, n in zip(starts, lengths) for p in range(start, start+n)], device=device)
         tokens = torch.tensor([t for ids in input_ids for t in ids], device=device)

@@ -26,18 +26,24 @@ class DecoderLayerRef(nn.Module):
         self.count=config['hc_count']
         prefix=f'model.language_model.layers.{layer_index}'
         eps=config['rms_norm_eps']
-        self.attn_hc=GatedResidualRef.from_weight_store(store,prefix+'.attn_hyper_connection',self.count,eps,backend=hc_backend,projection_backend=hc_projection_backend)
-        self.mlp_hc=GatedResidualRef.from_weight_store(store,prefix+'.mlp_hyper_connection',self.count,eps,backend=hc_backend,projection_backend=hc_projection_backend)
+        qwen4=config.get('model_type')=='qwen4_moe_text'
+        self.attn_hc=GatedResidualRef.from_weight_store(store,prefix+'.attn_hyper_connection',self.count,eps,backend=hc_backend,projection_backend=hc_projection_backend,qwen4=qwen4)
+        self.mlp_hc=GatedResidualRef.from_weight_store(store,prefix+'.mlp_hyper_connection',self.count,eps,backend=hc_backend,projection_backend=hc_projection_backend,qwen4=qwen4)
         if self.layer_type=='linear_attention':
             self.attention=GDNRef.from_weight_store(store,prefix+'.linear_attn',eps,
-                config.get('output_gate_type','silu'),activation_backend,gdn_backend)
-        elif self.layer_type=='full_attention':
+                config.get('output_gate_type','silu'),activation_backend,gdn_backend,
+                qwen4_config=config if qwen4 else None)
+        elif self.layer_type=='full_attention' or (qwen4 and self.layer_type=='indexed_attention'):
             from .ops.qsa_attention import QSARef
             self.attention=QSARef(store,prefix+'.self_attn',config,activation_backend,qsa_backend,kv_backend)
         else:raise ValueError('Unsupported layer type')
         self.ple=PLERef(store,prefix+'.ple',config) if layer_index+1 in config['ple_layer_ids'] else None
-        self.moe=MoERef(store,prefix+'.mlp',config['num_experts'],config['num_experts_per_tok'],
-            config.get('norm_topk_prob',True),activation_backend=activation_backend,expert_backend=expert_backend,router_backend=router_backend,moe_finalize=moe_finalize)
+        if qwen4:
+            from .ops.qwen4_moe import Qwen4MoE
+            self.moe=Qwen4MoE(store,prefix+'.mlp',config,expert_backend,activation_backend=='mxfp8')
+        else:
+            self.moe=MoERef(store,prefix+'.mlp',config['num_experts'],config['num_experts_per_tok'],
+                config.get('norm_topk_prob',True),activation_backend=activation_backend,expert_backend=expert_backend,router_backend=router_backend,moe_finalize=moe_finalize)
 
     def forward(self,hidden_states,positions,prev_block_output=None,prev_injection=None,
                 input_ids_cpu=None,context_cpu=None,state=None,prefill=False,position_start=None,return_prefixes=False,

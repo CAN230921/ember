@@ -17,7 +17,7 @@ from .request_control import GenerationCancelled
 from .speculative import _sync, _token
 from .speculative_policy import AdaptiveDraftDepth
 from .ops.ple import hint_next_prefill_chunk
-from .dflash_draft import LAYERS as DFLASH_LAYERS
+from .dflash_draft import capture_feature, LAYERS as DFLASH_LAYERS
 
 
 class ContinuousMTPPrefixCache(PrefixCache):
@@ -264,8 +264,8 @@ class ContinuousMTPRunner:
     session_type=MTPSession
     def __init__(self, engine, draft, cache=None, *, draft_tokens='adaptive',
                  policy_factory=None, low_sync=True):
-        if draft_tokens not in (1, 2, 'adaptive'):
-            raise ValueError('Expected one/two drafts or adaptive depth')
+        from .speculative import validate_depth
+        validate_depth(engine, draft_tokens)
         if policy_factory is not None and draft_tokens != 'adaptive':
             raise ValueError('A draft policy requires adaptive depth')
         if cache is not None and not isinstance(cache, ContinuousMTPPrefixCache):
@@ -343,8 +343,9 @@ class ContinuousMTPRunner:
             session.dflash_ctx = dflash.new_context(start)
         if dflash is not None and session.dflash_ctx is not None:
             taps = {}
-            def observer(index, value, _taps=taps, _tap=dflash.tap):
-                if isinstance(index, int) and index in DFLASH_LAYERS: _taps[index] = _tap(*value)
+            def observer(index, value, _taps=taps, _draft=dflash):
+                if isinstance(index, int) and index in getattr(dflash,'target_layers',DFLASH_LAYERS):
+                    _taps[index] = capture_feature(_draft,index,value)
         if taps is None:
             logits, state, hidden = self.engine(session.ids[start:end], session.state,
                 return_hidden=True, prefill_chunk=True, owned_graph_cache=True)
@@ -355,7 +356,8 @@ class ContinuousMTPRunner:
             if session.dflash_ctx.length != start:
                 session.dflash_ctx = None
             else:
-                dflash.extend(session.dflash_ctx, torch.cat([taps[i] for i in DFLASH_LAYERS], -1))
+                layers=getattr(dflash,'target_layers',DFLASH_LAYERS)
+                dflash.extend(session.dflash_ctx, torch.cat([taps[i] for i in layers], -1))
         _sync(self.engine)
         target_seconds = time.perf_counter() - begin
         final = end == len(session.ids)
@@ -457,12 +459,14 @@ class ContinuousMTPRunner:
             raise RuntimeError('Missing learned MTP proposal')
         proposals = [session.proposal]
         depth = session.policy.depth() if session.policy is not None else session.draft_tokens
-        if depth not in (1, 2):
+        if depth not in (1, 2) and not (depth == session.draft_tokens == 3):
             raise ValueError('Draft policy must choose one or two drafts')
-        if depth == 2 and remaining >= 3 and proposals[0] not in session.eos:
+        branch_multi, branch_state = session.draft_multi, session.draft_state
+        while len(proposals) < depth and remaining >= len(proposals)+2 and proposals[-1] not in session.eos:
             # This branch is disposable. QSA forward must preserve the original
             # committed draft state, exactly as in the serial MTP runner.
-            future = self.draft([proposals[0]], session.draft_multi, session.draft_state)
+            future = self.draft([proposals[-1]], branch_multi, branch_state)
+            branch_multi, branch_state = future.multi[-1:], future.state
             proposals.append(select_draft(future, session.select)[0])
             session.stats['recursive_drafts'] += 1
             del future

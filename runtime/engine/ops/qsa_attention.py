@@ -28,10 +28,11 @@ class TextRoPE:
     YaRN correction frequencies. Cache values are BF16 in this BF16 model.
     Only text (identical temporal/height/width positions) is supported here.
     """
-    def __init__(self,parameters,head_dim,device):
+    def __init__(self,parameters,head_dim,device,*,rounded_products=False):
         self.dim=int(head_dim*parameters.get('partial_rotary_factor',1))
         self.parameters=parameters
         self.device=device
+        self.rounded_products=rounded_products
         base=parameters.get('rope_theta',10000)
         exponent=torch.arange(0,self.dim,2,dtype=torch.float32,device=device)/self.dim
         frequency=base**exponent
@@ -68,17 +69,22 @@ class TextRoPE:
         return torch.cat((frequency.cos()*self.mscale,frequency.sin()*self.mscale),-1).bfloat16()
 
     def __call__(self,x,positions):
-        cache=self.cache_rows(positions).float()
+        cache=self.cache_rows(positions)
+        if not self.rounded_products:
+            cache=cache.float()
         cos,sin=cache.chunk(2,-1)
         cos,sin=cos[:,None,:],sin[:,None,:]
-        first,second=x[...,:self.dim].float().chunk(2,-1)
+        rotated_input=x[...,:self.dim]
+        if not self.rounded_products:
+            rotated_input=rotated_input.float()
+        first,second=rotated_input.chunk(2,-1)
         rotated=torch.cat((first*cos-second*sin,second*cos+first*sin),-1).to(x.dtype)
         return torch.cat((rotated,x[...,self.dim:]),-1)
 
 
 @dataclass
 class QSAState:
-    packed: object = None  # [tokens, KV heads, K bytes/V bytes/K scales/V scales]
+    packed: object = None  # [tokens, KV heads, packed NVFP4 or concatenated BF16]
     raw_tail: object = None
     tail_positions: object = None
     compressed: object = None
@@ -87,7 +93,8 @@ class QSAState:
     def length(self):return 0 if self.packed is None else self.packed.shape[0]
 
 
-def select_tokens(queries,compressed,positions,ratio=4,budget=2048,positions_cpu=None,fast_prefix=True):
+def select_tokens(queries,compressed,positions,ratio=4,budget=2048,positions_cpu=None,fast_prefix=True,
+                  *, cuda_kernels=True,torch_topk=False):
     """Sum of positive per-head scores; select blocks plus current open tail.
 
     CUDA sparse selection preserves the pinned deterministic top-k's order.
@@ -96,13 +103,13 @@ def select_tokens(queries,compressed,positions,ratio=4,budget=2048,positions_cpu
     if budget%ratio:raise ValueError('Budget must contain complete groups')
     host_positions=positions.tolist() if positions_cpu is None else positions_cpu
     maximum=max(host_positions,default=-1)
-    if fast_prefix and queries.is_cuda and ratio==4 and budget==2048 and maximum<2051:
+    if cuda_kernels and fast_prefix and queries.is_cuda and ratio==4 and budget==2048 and maximum<2051:
         if (maximum+1)//ratio>compressed.shape[0]:raise ValueError('Missing compressed history')
         from .qsa_indexer import full_prefix
         return full_prefix(positions)
-    if queries.is_cuda and ratio==4 and budget==2048 and maximum>=2051:
+    if cuda_kernels and queries.is_cuda and ratio==4 and budget==2048 and maximum>=2051:
         from .qsa_indexer import select
-        return select(queries,compressed,positions)
+        return select(queries,compressed,positions,torch_topk=torch_topk)
     output=torch.full((queries.shape[0],budget+ratio-1),-1,dtype=torch.int32,device=queries.device)
     for row,position in enumerate(host_positions):
         visible=(position+1)//ratio
@@ -186,10 +193,27 @@ def sparse_attention(query,packed,indices):
     return output
 
 
+def sparse_attention_bf16(query,history,indices):
+    """Reference QSA over selected, unquantized keys and values."""
+    keys,values=materialize_kv(history).chunk(2,dim=-1)
+    kv_heads,dim=keys.shape[1:]
+    output=torch.empty_like(query)
+    for row,selection in enumerate(indices):
+        ids=selection[selection>=0].long()
+        q=query[row].reshape(kv_heads,-1,dim)
+        k=keys[ids].transpose(0,1)
+        v=values[ids].transpose(0,1)
+        weights=(q@k.transpose(-2,-1))*dim**-0.5
+        probabilities=weights.softmax(dim=-1,dtype=torch.float32).to(query.dtype)
+        output[row]=(probabilities@v).reshape_as(query[row])
+    return output
+
+
 class QSARef(nn.Module):
     def __init__(self,store,prefix,config,activation_backend='torch',attention_backend='torch',kv_backend='contiguous'):
         super().__init__()
         self.config=config; self.activation_backend=activation_backend
+        self.bf16_cache=config.get('model_type')=='qwen4_moe_text'
         if attention_backend not in ('torch', 'triton'):
             raise ValueError('Unknown QSA attention backend')
         self.attention_backend=attention_backend
@@ -199,22 +223,42 @@ class QSARef(nn.Module):
         self.dim=config['head_dim']; self.eps=config['rms_norm_eps']
         def get(suffix):return store.get(prefix+'.'+suffix)
         # Original checkpoint stores separate Q+gate, K and V projections.
-        quantized=prefix+'.q_proj.weight_scale_inv' in store.weight_map
-        weights={'qkv':torch.cat((get('q_proj.weight'),get('k_proj.weight'),get('v_proj.weight'))),
-            'qkv_scale':torch.cat((get('q_proj.weight_scale_inv'),get('k_proj.weight_scale_inv'),get('v_proj.weight_scale_inv'))) if quantized else None,
+        quantized=not self.bf16_cache and prefix+'.q_proj.weight_scale_inv' in store.weight_map
+        names=('q_proj','k_proj','v_proj')
+        if self.bf16_cache:
+            from .qwen4_weights import dense_bundle
+            native=activation_backend=='mxfp8'
+            qkv,qkv_scale=dense_bundle(store,tuple(prefix+'.'+name for name in names),native)
+            out,out_scale=dense_bundle(store,(prefix+'.o_proj',),native)
+        else:
+            qkv=torch.cat(tuple(get(name+'.weight') for name in names))
+            qkv_scale=torch.cat(tuple(get(name+'.weight_scale_inv') for name in names)) if quantized else None
+            out=get('o_proj.weight')
+            out_scale=get('o_proj.weight_scale_inv') if quantized else None
+        weights={'qkv':qkv,'qkv_scale':qkv_scale,
             'q_norm':get('q_norm.weight'),'k_norm':get('k_norm.weight'),
-            'out':get('o_proj.weight'),'out_scale':get('o_proj.weight_scale_inv') if quantized else None,
-            'index_qk':get('indexer.index_qk_proj.weight'),
+            'out':out,'out_scale':out_scale,
+            'index_qk':(dense_bundle(store,(prefix+'.indexer.index_qk_proj',))[0]
+                        if self.bf16_cache else get('indexer.index_qk_proj.weight')),
             'index_qnorm':get('indexer.q_layernorm.weight'),'index_knorm':get('indexer.k_layernorm.weight')}
         for name,tensor in weights.items():self.register_buffer(name,tensor)
-        self.rope=TextRoPE(config['rope_parameters'],self.dim,self.qkv.device)
+        self.rope=TextRoPE(config['rope_parameters'],self.dim,self.qkv.device,
+                           rounded_products=self.bf16_cache)
 
     def project(self,x,positions):
-        projected=F.linear(x,self.qkv) if self.qkv_scale is None else fp8_linear(x,self.qkv,self.qkv_scale,self.activation_backend)
-        return self.project_core(projected,positions)
+        return self.project_core(self.projection(x,self.qkv,self.qkv_scale),positions)
+
+    def projection(self,x,weight,scale):
+        if self.bf16_cache:
+            from .qwen4_weights import dense_linear
+            y = dense_linear(x,weight,scale)
+            if weight is self.out and hasattr(self,'output_delta'):
+                return self.output_delta(x,y)
+            return y
+        return F.linear(x,weight) if scale is None else fp8_linear(x,weight,scale,self.activation_backend)
 
     def project_core(self,projected,positions):
-        if self.attention_backend=='triton':
+        if self.attention_backend=='triton' and not self.bf16_cache:
             from .qsa_triton import project_qkv
             return project_qkv(projected,self.q_norm,self.k_norm,self.rope.cache_rows(positions),self.eps)
         qgate,k,v=projected.split((self.heads*2*self.dim,self.kv_heads*self.dim,self.kv_heads*self.dim),-1)
@@ -234,7 +278,7 @@ class QSARef(nn.Module):
         q,raw=projected.split((heads*dim,dim),-1)
         q=q.reshape(-1,heads,dim)
         if position_start is None or (position_start+x.shape[0])//ratio>c['indexer_budget']//ratio:
-            if self.attention_backend=='triton':
+            if self.attention_backend=='triton' and not self.bf16_cache:
                 from .qsa_indexer import norm_rope
                 q=norm_rope(q,self.index_qnorm,self.rope.cache_rows(positions),self.eps,
                             self.rope.parameters.get('mrope_section'))
@@ -251,7 +295,7 @@ class QSARef(nn.Module):
         compressed=state.compressed
         if complete:
             pooled_positions=positions_all[:complete*ratio:ratio]
-            if self.attention_backend=='triton':
+            if self.attention_backend=='triton' and not self.bf16_cache:
                 from .qsa_indexer import compress
                 pooled=compress(raw[:complete*ratio],self.index_knorm,self.rope.cache_rows(pooled_positions),self.eps,
                                 self.rope.parameters.get('mrope_section'))
@@ -262,7 +306,9 @@ class QSARef(nn.Module):
         if compressed is None:compressed=raw.new_empty(0,1,dim)
         host_positions=range(position_start,position_start+x.shape[0]) if position_start is not None else None
         ids=select_tokens(q,compressed,positions,ratio,c['indexer_budget'],host_positions,
-                          getattr(self,'fast_prefix',True))
+                          getattr(self,'fast_prefix',True),
+                          cuda_kernels=not self.bf16_cache or self.attention_backend=='triton',
+                          torch_topk=self.bf16_cache)
         final=QSAState(state.packed,raw[complete*ratio:].contiguous(),positions_all[complete*ratio:].contiguous(),compressed)
         if return_prefixes:
             prefixes=[]
@@ -293,17 +339,26 @@ class QSARef(nn.Module):
         q,k,v,gate=self.project(x,positions)
         indexed=self.index(x,positions,state,position_start,return_prefixes,prefill_chunk)
         indices,state=indexed[:2]
-        packed=pack_kv(k,v)
-        state.packed=append_kv(state.packed,packed,self.kv_backend,
-            prefill_chunk or previous_length==0 or x.shape[0]>VERIFY_ROWS)
-        if self.attention_backend == 'triton':
-            from .qsa_triton import sparse_attention as kernel_attention
-            core=kernel_attention(q.contiguous(),state.packed,indices,
-                prefill_mode=getattr(self,'prefill_mode','packed'),verify=return_prefixes)
+        if self.bf16_cache:
+            packed=torch.cat((k,v),dim=-1)
+            state.packed=append_kv(state.packed,packed,self.kv_backend,prefill_chunk or previous_length==0)
+            if self.attention_backend=='triton':
+                from .qsa_bf16_triton import sparse_attention as kernel_attention
+                core=kernel_attention(q,state.packed,indices,previous_length)
+            else:
+                core=sparse_attention_bf16(q,state.packed,indices)
         else:
-            core=sparse_attention(q,state.packed,indices)
+            packed=pack_kv(k,v)
+            state.packed=append_kv(state.packed,packed,self.kv_backend,
+                prefill_chunk or previous_length==0 or x.shape[0]>VERIFY_ROWS)
+            if self.attention_backend == 'triton':
+                from .qsa_triton import sparse_attention as kernel_attention
+                core=kernel_attention(q.contiguous(),state.packed,indices,
+                    prefill_mode=getattr(self,'prefill_mode','packed'),verify=return_prefixes)
+            else:
+                core=sparse_attention(q,state.packed,indices)
         gated=core.flatten(1)*torch.sigmoid(gate)
-        output=F.linear(gated,self.out) if self.out_scale is None else fp8_linear(gated,self.out,self.out_scale,self.activation_backend)
+        output=self.projection(gated,self.out,self.out_scale)
         result=(output,state)
         if return_prefixes:
             for rows,prefix in enumerate(indexed[2],1):

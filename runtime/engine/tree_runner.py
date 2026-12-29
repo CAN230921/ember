@@ -10,7 +10,9 @@ import torch
 
 from .candidate_tree import CandidateTree
 from .continuous_mtp import ContinuousMTPRunner,MTPSession
-from .dflash_draft import DFlashDraft,LAYERS
+from .dflash_draft import capture_feature, DFlashDraft,LAYERS
+from .limits import VERIFY_ROWS
+from .model import EngineState
 from .prefix_cache import clone_state
 
 
@@ -19,7 +21,7 @@ class TreeSession(MTPSession):
         result=super().result(cache_bytes)
         result['draft_tokens']=None
         result['speculative'].update(strategy='tree',scheduling='cooperative_round_robin',
-            batched_verification=False,policy=dict(strategy=self.tree_policy,max_nodes=8,max_leaves=4),
+            batched_verification=False,policy=dict(strategy=self.tree_policy,max_nodes=self.tree_node_budget,max_leaves=4),
             tree_consumption_rate=self.stats.get('tree_consumed_nodes',0)/self.stats['tree_nodes']
                 if self.stats.get('tree_nodes') else None)
         return result
@@ -37,6 +39,8 @@ class TreeMTPRunner(ContinuousMTPRunner):
         if type(tree_kernel) is not bool:raise ValueError('Expected a boolean tree kernel option')
         super().__init__(*args,**kwargs)
         self.tree_policy=tree_policy;self.engine.tree_gdn_kernel=tree_kernel
+        self.exact_rows=getattr(self.engine,'row_exact_verification',False)
+        self.node_budget=VERIFY_ROWS if self.exact_rows else 8
         self.engine.tree_chain_fastpath=True
         if dflash is None:
             directory=os.environ.get('SPARK_DFLASH_DIR')
@@ -46,11 +50,12 @@ class TreeMTPRunner(ContinuousMTPRunner):
         self.dflash=dflash
 
     def snapshot(self):
-        return dict(enabled=True,strategy='tree',policy=self.tree_policy,max_nodes=8,max_leaves=4,
+        return dict(enabled=True,strategy='tree',policy=self.tree_policy,max_nodes=self.node_budget,max_leaves=4,
             scheduling='cooperative_round_robin',batched_verification=False,mixed_prefill_decode=False)
 
     def start(self,*args,**kwargs):
         session=super().start(*args,**kwargs);session.tree_policy=self.tree_policy
+        session.tree_node_budget=self.node_budget
         session.stats.update(tree_rounds=0,tree_nodes=0,tree_consumed_nodes=0)
         return session
 
@@ -68,6 +73,34 @@ class TreeMTPRunner(ContinuousMTPRunner):
         error=self.decode_batch([session],forced_tokens=[token])[0]
         if error is not None:raise error
 
+    def _select_exact_path(self,session,tree,remaining,observe,features_for):
+        # The target must use M=1 for canonical Qwen4 results. Walk only the
+        # path selected by those target logits and keep its cache disposable.
+        state=EngineState(list(session.state.layers),list(session.state.tokens))
+        children={(parent,token):node for node,(parent,token) in
+                  enumerate(zip(tree.parents,tree.tokens)) if node}
+        node=0
+        consumed,emitted,features=[],[],[]
+        while True:
+            self._cancel(session)
+            logits,state=self.engine([tree.tokens[node]],state,observer=observe,owned_graph_cache=True)
+            token=session.select(logits)[0]
+            consumed.append(node)
+            emitted.append(token)
+            features.append(features_for(None))
+            if token in session.eos:
+                reason='eos'
+                break
+            if len(emitted)==remaining:
+                reason='budget'
+                break
+            child=children.get((node,token))
+            if child is None:
+                reason='miss' if node in tree.parents[1:] else 'leaf'
+                break
+            node=child
+        return state,tuple(consumed),tuple(emitted),reason,torch.cat(features)
+
     def _step(self,session,emission_limit=None,forced=None):
         self._cancel(session);self._wait();begin=time.perf_counter()
         remaining=session.budget-len(session.generated)
@@ -76,26 +109,37 @@ class TreeMTPRunner(ContinuousMTPRunner):
         if ctx is None or ctx.length!=len(session.state.tokens):raise RuntimeError('Tree draft history is misaligned')
         taps={}
         def observe(index,value):
-            if isinstance(index,int) and index in LAYERS:taps[index]=self.dflash.tap(*value)
+            if isinstance(index,int) and index in getattr(self.dflash,'target_layers',LAYERS):
+                taps[index]=capture_feature(self.dflash,index,value)
+        def features_for(nodes):
+            layers=getattr(self.dflash,'target_layers',LAYERS)
+            if nodes is None:
+                return torch.cat([taps[i] for i in layers],-1)
+            indices=torch.tensor(nodes,device=self.engine.embedding.device,dtype=torch.long)
+            return torch.cat([taps[i].index_select(0,indices) for i in layers],-1)
         known=session.generated[-1];tree=None
+        features=None
         if forced is not None:
             # Ordinary forward can mutate its input container. The forced
             # branch stays disposable until the cancellation check below.
             _,state=self.engine([known],clone_state(session.state),observer=observe,owned_graph_cache=True)
             nodes=(0,);emitted=(forced,);reason='forced'
         else:
+            node_budget=min(self.node_budget,remaining) if self.exact_rows else self.node_budget
             tree=(CandidateTree((known,),(-1,)) if remaining==1 else
-                  self.dflash.propose_tree(ctx,known,node_budget=8,policy=self.tree_policy))
-            tx=self.engine.verify_tree(tree,session.state,observe)
-            try:
-                selected=tx.select(remaining,session.eos)
-                self._cancel(session)
-                state=tx.commit(selected)
-                nodes=selected.consumed_nodes;emitted=selected.emitted;reason=selected.reason
-            finally:
-                if tx.status=='open':tx.discard()
-        indices=torch.tensor(nodes,device=self.engine.embedding.device,dtype=torch.long)
-        features=torch.cat([taps[i].index_select(0,indices) for i in LAYERS],-1)
+                  self.dflash.propose_tree(ctx,known,node_budget=node_budget,policy=self.tree_policy))
+            if self.exact_rows:
+                state,nodes,emitted,reason,features=self._select_exact_path(session,tree,remaining,observe,features_for)
+            else:
+                tx=self.engine.verify_tree(tree,session.state,observe)
+                try:
+                    selected=tx.select(remaining,session.eos)
+                    self._cancel(session)
+                    state=tx.commit(selected)
+                    nodes=selected.consumed_nodes;emitted=selected.emitted;reason=selected.reason
+                finally:
+                    if tx.status=='open':tx.discard()
+        if features is None:features=features_for(nodes)
         self._cancel(session)
         self.dflash.push(ctx,features);session.accept(emitted,state)
         if ctx.length!=len(state.tokens):raise RuntimeError('Committed tree draft history is misaligned')
@@ -112,8 +156,9 @@ class TreeMTPRunner(ContinuousMTPRunner):
             session.stats['corrections']+=corrections;session.stats['discarded']+=proposed-accepted-corrections
             session.stats['bonus_tokens']+=int(reason=='leaf')
         self._wait()
+        verified_rows=len(tree.tokens) if tree is not None and not self.exact_rows else len(nodes)
         session.iterations.append(dict(mode='reasoning_control' if forced is not None else 'tree',
-            emitted=len(emitted),verification_rows=len(tree.tokens) if tree is not None else 1,
+            emitted=len(emitted),verification_rows=verified_rows,
             tree_depth=max(map(len,tree.paths()))-1 if tree is not None else 0,
             tree_reason=reason,batch_size=1,seconds=time.perf_counter()-begin))
         self._cancel(session)

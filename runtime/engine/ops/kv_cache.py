@@ -9,6 +9,9 @@ import torch
 
 
 class PagedKV:
+    row_shape=(2,288)
+    row_dtype=torch.uint8
+
     def __init__(self,pages,table,length,block_size=256):
         self._pages=tuple(pages)
         self.block_table=table
@@ -19,7 +22,7 @@ class PagedKV:
         if not self._pages:raise ValueError('Paged KV requires a nonempty history')
 
     @property
-    def shape(self):return (self.length,2,288)
+    def shape(self):return (self.length,*self.row_shape)
 
     @property
     def dtype(self):return self._pages[0].dtype
@@ -29,10 +32,10 @@ class PagedKV:
 
     def is_contiguous(self):return False
 
-    @staticmethod
-    def _validate(rows,block_size):
-        if rows.ndim!=3 or rows.shape[1:]!=(2,288) or rows.dtype!=torch.uint8 or not rows.is_contiguous():
-            raise ValueError('Expected contiguous checkpoint NVFP4 rows [N,2,288]')
+    @classmethod
+    def _validate(cls,rows,block_size):
+        if rows.ndim!=3 or rows.shape[1:]!=cls.row_shape or rows.dtype!=cls.row_dtype or not rows.is_contiguous():
+            raise ValueError(f'Expected contiguous {cls.row_dtype} KV rows [N,{cls.row_shape[0]},{cls.row_shape[1]}]')
         if not len(rows):raise ValueError('Cannot append an empty KV block')
         if block_size<16 or block_size>1024 or block_size&(block_size-1):
             raise ValueError('Page size must be a power of two from 16 to 1024')
@@ -47,7 +50,7 @@ class PagedKV:
                 # A full freshly packed page can stay a view of its producer.
                 pages.append(view)
             else:
-                page=rows.new_empty(block_size,2,288)
+                page=rows.new_empty(block_size,*cls.row_shape)
                 page[:len(view)].copy_(view)
                 pages.append(page)
         table=torch.tensor([p.data_ptr() for p in pages],device=rows.device,dtype=torch.int64)
@@ -59,7 +62,7 @@ class PagedKV:
         block=self.block_size; keep=self.length//block; offset=self.length%block
         pages=list(self._pages[:keep]); added=[]; consumed=0
         if offset:
-            page=rows.new_empty(block,2,288)
+            page=rows.new_empty(block,*self.row_shape)
             page[:offset].copy_(self._pages[keep][:offset])
             take=min(block-offset,len(rows))
             page[offset:offset+take].copy_(rows[:take])
@@ -68,7 +71,7 @@ class PagedKV:
             view=rows[start:start+block]
             if len(view)==block:added.append(view)
             else:
-                page=rows.new_empty(block,2,288)
+                page=rows.new_empty(block,*self.row_shape)
                 page[:len(view)].copy_(view)
                 added.append(page)
         if rows.is_cuda and len(added)<=2:
@@ -101,6 +104,11 @@ def materialize_kv(history):
     return history.to_dense() if isinstance(history,PagedKV) else history
 
 
+class PagedBF16KV(PagedKV):
+    row_shape=(2,512)
+    row_dtype=torch.bfloat16
+
+
 def append_kv(history,rows,backend='contiguous',prefill=False):
     if backend not in ('contiguous','paged','auto'):raise ValueError('Unknown KV storage backend')
     if isinstance(history,PagedKV):return history.append(rows)
@@ -109,6 +117,7 @@ def append_kv(history,rows,backend='contiguous',prefill=False):
     # views of that immutable prefill buffer.
     if backend=='auto' and prefill:backend='contiguous'
     if backend=='paged' or backend=='auto' and history is not None and len(history)+len(rows)>8192:
-        if history is None:return PagedKV.from_dense(rows)
-        return PagedKV.from_dense(history).append(rows)
+        page_type=PagedBF16KV if rows.dtype==torch.bfloat16 else PagedKV
+        if history is None:return page_type.from_dense(rows)
+        return page_type.from_dense(history).append(rows)
     return rows if history is None else torch.cat((history,rows))

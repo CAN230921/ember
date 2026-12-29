@@ -20,6 +20,7 @@ class MTPMoE(nn.Module):
         super().__init__()
         if backend not in ('flashinfer','torch'):raise ValueError('Unknown BF16 MTP MoE backend')
         self.backend=backend
+        self.qwen4=config.get('model_type')=='qwen4_moe_text'
         self.top_k=config['num_experts_per_tok'] if top_k is None else top_k
         self.renormalize=config.get('norm_topk_prob',True)
         self.num_experts=config['num_experts']
@@ -30,6 +31,13 @@ class MTPMoE(nn.Module):
         self.register_buffer('shared_gate',get('shared_expert_gate.weight'))
         self.register_buffer('shared_up',torch.cat([get('shared_expert.'+p+'.weight') for p in ('gate_proj','up_proj')]))
         self.register_buffer('shared_down',get('shared_expert.down_proj.weight'))
+        self.packed = None
+        if self.qwen4 and prefix+'.experts.0.up_proj.weight_scale_2' in store.weight_map:
+            from .qwen4_local import PackedExperts
+            self.packed = PackedExperts(store,prefix+'.experts.',self.num_experts,
+                                        config['hidden_size'],self.intermediate)
+            self.fp4 = self.fp8 = False
+            return
         bank=get('experts.gate_up_proj')
         if bank.shape!=(self.num_experts,2*self.intermediate,config['hidden_size']) or bank.dtype!=torch.bfloat16:
             raise ValueError('Unexpected checkpoint MTP gate/up bank')
@@ -57,12 +65,20 @@ class MTPMoE(nn.Module):
             torch.cuda.empty_cache()
 
     def route(self,x):
-        from .native_kernels import topk_softmax
         logits=F.linear(x,self.router)
-        weights,ids=topk_softmax(logits,self.top_k,self.renormalize)
+        if self.qwen4:
+            weights,ids=logits.float().softmax(-1).topk(self.top_k)
+            if self.renormalize:
+                weights=weights/weights.sum(-1,keepdim=True)
+            ids=ids.int()
+        else:
+            from .native_kernels import topk_softmax
+            weights,ids=topk_softmax(logits,self.top_k,self.renormalize)
         return weights,ids,logits
 
     def routed(self,x,weights,ids,backend=None):
+        if getattr(self,'packed',None) is not None:
+            return self.packed(x,ids,weights)
         if getattr(self,'fp4',False):
             from .mtp_moe_fp4 import routed as fp4_routed
             return fp4_routed(x,weights,ids,self.w13_fp4,self.s13,self.g13,self.w2_fp4,self.s2,self.g2)

@@ -14,7 +14,8 @@ from .gdn_prefill import chunk_prefill
 
 
 class GDNRef(nn.Module):
-    def __init__(self, weights, eps=1e-6, gate_activation='silu',activation_backend='torch',core_backend='torch'):
+    def __init__(self, weights, eps=1e-6, gate_activation='silu',activation_backend='torch',core_backend='torch',
+                 *, qwen4_config=None):
         super().__init__()
         for name,tensor in weights.items():
             self.register_buffer(name,tensor)
@@ -22,22 +23,50 @@ class GDNRef(nn.Module):
         self.activation_backend=activation_backend
         if core_backend not in ('torch','kernels'):raise ValueError('Unknown GDN core backend')
         self.core_backend=core_backend
-        self.key_heads,self.value_heads,self.key_dim,self.value_dim=16,48,128,128
-        if self.conv.shape != (10240,4) or self.qkvz.shape != (16384,2560):
-            raise ValueError('Only the verified GB10 checkpoint GDN shapes are supported')
+        self.qwen4 = qwen4_config is not None
+        if self.qwen4:
+            if activation_backend not in ('torch','mxfp8'):
+                raise ValueError('Unsupported Qwen4 GDN projection backend')
+            self.key_heads = qwen4_config['linear_num_key_heads']
+            self.value_heads = qwen4_config['linear_num_value_heads']
+            self.key_dim = qwen4_config['linear_key_head_dim']
+            self.value_dim = qwen4_config['linear_value_head_dim']
+            hidden = qwen4_config['hidden_size']
+            kernel = qwen4_config['linear_conv_kernel_dim']
+            if core_backend=='kernels' and (self.key_heads,self.value_heads,self.key_dim,self.value_dim,kernel)!=(16,32,128,128,4):
+                raise ValueError('Unexpected Qwen4 GDN kernel geometry')
+        else:
+            self.key_heads,self.value_heads,self.key_dim,self.value_dim=16,48,128,128
+            hidden,kernel=2560,4
+        self.value_width = self.value_heads * self.value_dim
+        self.conv_width = 2 * self.key_heads * self.key_dim + self.value_width
+        if (self.conv.shape != (self.conv_width,kernel)
+                or self.qkvz.shape != (self.conv_width + self.value_width,hidden)):
+            raise ValueError('GDN tensors do not match the configured geometry')
 
     @classmethod
-    def from_weight_store(cls,store,prefix,eps=1e-6,gate_activation='silu',activation_backend='torch',core_backend='torch'):
+    def from_weight_store(cls,store,prefix,eps=1e-6,gate_activation='silu',activation_backend='torch',core_backend='torch',
+                          *, qwen4_config=None):
         def get(suffix): return store.get(prefix+'.'+suffix)
+        names=('in_proj_qkv','in_proj_z')
+        if qwen4_config is None:
+            qkvz=torch.cat(tuple(get(name+'.weight') for name in names))
+            qkvz_scale=torch.cat(tuple(get(name+'.weight_scale_inv') for name in names))
+            out,out_scale=get('out_proj.weight'),get('out_proj.weight_scale_inv')
+        else:
+            from .qwen4_weights import dense_bundle
+            native=activation_backend=='mxfp8'
+            qkvz,qkvz_scale=dense_bundle(store,tuple(prefix+'.'+name for name in names),native)
+            out,out_scale=dense_bundle(store,(prefix+'.out_proj',),native)
         weights={
-            'qkvz':torch.cat((get('in_proj_qkv.weight'),get('in_proj_z.weight'))),
-            'qkvz_scale':torch.cat((get('in_proj_qkv.weight_scale_inv'),get('in_proj_z.weight_scale_inv'))),
-            'ba':torch.cat((get('in_proj_b.weight'),get('in_proj_a.weight'))),
-            'conv':get('conv1d.weight').reshape(10240,4),
+            'qkvz':qkvz,'qkvz_scale':qkvz_scale,
+            'ba':(dense_bundle(store,(prefix+'.in_proj_b',prefix+'.in_proj_a'))[0]
+                  if qwen4_config is not None else torch.cat((get('in_proj_b.weight'),get('in_proj_a.weight')))),
+            'conv':get('conv1d.weight').squeeze(1),
             'A_log':get('A_log'),'dt_bias':get('dt_bias'),'norm':get('norm.weight'),
-            'out':get('out_proj.weight'),'out_scale':get('out_proj.weight_scale_inv'),
+            'out':out,'out_scale':out_scale,
         }
-        return cls(weights,eps,gate_activation,activation_backend,core_backend)
+        return cls(weights,eps,gate_activation,activation_backend,core_backend,qwen4_config=qwen4_config)
 
     def project(self,x,preserve_rows=False):
         # M=2 selects a different cuBLAS BA projection and changes a near-zero
@@ -48,12 +77,19 @@ class GDNRef(nn.Module):
         return self.qkvz_linear(x),ba
 
     def qkvz_linear(self,x):
+        if self.qwen4:
+            from .qwen4_weights import dense_linear
+            return dense_linear(x,self.qkvz,self.qkvz_scale)
         from . import nvfp4_linear
         lin=getattr(self,'nvfp4',{}).get('qkvz')
         if lin is not None and 'qkvz' in nvfp4_linear.ACTIVE:return lin(x)
         return fp8_linear(x,self.qkvz,self.qkvz_scale,self.activation_backend)
 
     def out_linear(self,x):
+        if self.qwen4:
+            from .qwen4_weights import dense_linear
+            y = dense_linear(x,self.out,self.out_scale)
+            return self.output_delta(x,y) if hasattr(self,'output_delta') else y
         from . import nvfp4_linear
         lin=getattr(self,'nvfp4',{}).get('out')
         if lin is not None and 'out' in nvfp4_linear.ACTIVE:return lin(x)
@@ -69,6 +105,8 @@ class GDNRef(nn.Module):
             raise ValueError('This attention slice supports one to three decode tokens')
         if return_prefixes and prefill:
             raise ValueError('Prefix capture requires decode')
+        if self.qwen4:
+            return self.run_qwen4_core(qkvz,ba,state,return_prefixes)
         if state is None:
             state=GDNState.zeros(1,device=qkvz.device,dtype=qkvz.dtype,state_dtype=torch.bfloat16)
         if prefill:
@@ -110,6 +148,32 @@ class GDNRef(nn.Module):
             state=GDNState(hist,new_state)
             if return_prefixes:prefixes.append(state)
         result=(torch.cat(normalized),state)
+        return (*result,prefixes) if return_prefixes else result
+
+    def run_qwen4_core(self,qkvz,ba,state,return_prefixes):
+        if state is None:
+            state = GDNState.zeros(1,self.key_heads,self.value_heads,self.key_dim,self.value_dim,
+                                   self.conv.shape[-1],qkvz.device,qkvz.dtype,torch.float32)
+        signal,gates = qkvz.split((self.conv_width,self.value_width),dim=-1)
+        outputs,prefixes = [],[]
+        for row in range(len(signal)):
+            window = torch.cat((state.conv,signal[row:row+1,:,None]),dim=-1)
+            convolved = (window.float()*self.conv.float()).sum(dim=-1).to(qkvz.dtype)
+            convolved = F.silu(convolved)
+            history = window[:,:,1:].contiguous()
+            b,a = ba[row:row+1].chunk(2,dim=-1)
+            q,k,v,decay,beta = post_conv_prep(convolved,a,b,self.A_log,self.dt_bias,
+                                              self.key_heads,self.key_dim,self.value_dim)
+            out,recurrent = recurrent_step(q,k,v,decay,beta,state.recurrent)
+            normalized = out.float()
+            normalized = normalized * torch.rsqrt(normalized.square().mean(-1,keepdim=True)+self.eps)
+            z = gates[row:row+1].reshape_as(out)
+            normalized = self.norm * normalized.to(out.dtype)
+            outputs.append((normalized*z.float().sigmoid()).to(out.dtype).flatten(1))
+            state = GDNState(history,recurrent)
+            if return_prefixes:
+                prefixes.append(state)
+        result = (torch.cat(outputs),state)
         return (*result,prefixes) if return_prefixes else result
 
     def forward(self,x,state=None,prefill=False,return_prefixes=False):

@@ -59,32 +59,44 @@ def hc_combine_norm(residual, block_output, injection, weight, eps, hc_count):
 
 class GatedResidualRef(nn.Module):
     @classmethod
-    def from_weight_store(cls, store, prefix, hc_count=4, eps=1e-6, use_combine=True,backend='torch',projection_backend='torch'):
+    def from_weight_store(cls, store, prefix, hc_count=4, eps=1e-6, use_combine=True,backend='torch',projection_backend='torch',
+                          *, qwen4=False):
         norm = store.get(prefix + ".hc_norm.weight")
         down = store.get(prefix + ".input_mix_weight_down.weight")
         up = store.get(prefix + ".input_mix_weight_up.weight")
         if use_combine:
             injection = store.get(prefix + ".block_inject_weight.weight")
+            if qwen4:
+                module = cls(norm,down,up,hc_count,eps,use_combine,backend,projection_backend,qwen4=True)
+                module.register_buffer('inject_weight',injection)
+                return module
             padding = (-(down.shape[0] + hc_count)) % 16
             down = torch.cat((down, injection, down.new_zeros(padding, down.shape[1])), dim=0)
-        return cls(norm, down, up, hc_count, eps,use_combine,backend,projection_backend)
+        return cls(norm, down, up, hc_count, eps,use_combine,backend,projection_backend,qwen4=qwen4)
 
-    def __init__(self, norm_weight, down_weight, up_weight, hc_count=4, eps=1e-6, use_combine=True,backend='torch',projection_backend='torch'):
+    def __init__(self, norm_weight, down_weight, up_weight, hc_count=4, eps=1e-6, use_combine=True,backend='torch',projection_backend='torch',
+                 *, qwen4=False):
         super().__init__()
         self.register_buffer("norm_weight", norm_weight)
         self.register_buffer("down_weight", down_weight)
         self.register_buffer("up_weight", up_weight)
         self.hc_count, self.eps, self.use_combine = hc_count, eps, use_combine
+        self.qwen4 = qwen4
         if backend not in ('torch','triton'):raise ValueError('Unknown HC backend')
         self.backend=backend
         if projection_backend not in ('torch','sm121','sm121-two'):raise ValueError('Unknown HC projection backend')
         self.projection_backend=projection_backend
         self.fused = os.environ.get('SPARK_HC_FUSED','0')=='1'
+        self.qwen4_fused=(qwen4 and hc_count==4 and norm_weight.numel()==8192
+                          and norm_weight.is_cuda and os.environ.get('SPARK_QWEN4_FUSED_HC','0')=='1')
+        if self.qwen4_fused:
+            from .qwen4_hc import checked_sigmoid
+            self.register_buffer('hc_sigmoid',checked_sigmoid(norm_weight.device),persistent=False)
         self.rank = up_weight.shape[1]
         dim = up_weight.shape[0]
         if down_weight.ndim != 2 or down_weight.shape[1] != dim or dim % hc_count:
             raise ValueError("Invalid projection shape")
-        if down_weight.shape[0] < self.rank + (hc_count if use_combine else 0):
+        if down_weight.shape[0] < self.rank + (hc_count if use_combine and not qwen4 else 0):
             raise ValueError("Missing injection rows")
 
     def fused_rows(self, rows):
@@ -124,7 +136,36 @@ class GatedResidualRef(nn.Module):
             return torch.cat([F.linear(row,weight) for row in x.split(1)])
         return F.linear(x,weight)
 
+    def _qwen4_normalized(self,residual,xn,preserve_rows):
+        lowrank = F.silu(self.project(xn,self.down_weight,preserve_rows)/self.hc_count)
+        gates = self.project(lowrank,self.up_weight,preserve_rows)
+        if self.qwen4_fused and len(xn)>=32:
+            from .qwen4_hc import gate
+            mixed=gate(gates,xn,self.hc_sigmoid)
+        else:
+            mixed = (gates.sigmoid()*xn).reshape(len(xn),self.hc_count,-1).mean(dim=1)
+        injection = None
+        if self.use_combine:
+            injection = 2 * (self.project(xn,self.inject_weight,preserve_rows)/self.hc_count).sigmoid()
+        return residual,mixed,injection
+
     def mix(self, residual, preserve_rows=False):
+        if self.qwen4:
+            if preserve_rows and len(residual)>1:
+                # Torch's pointwise/reduction layout can vary between M=1 and
+                # M>1. Preserve the entire canonical HC row during verification.
+                rows=[self.mix(row) for row in residual.split(1)]
+                mixed=torch.cat([row[1] for row in rows])
+                injection=torch.cat([row[2] for row in rows]) if self.use_combine else None
+                return residual,mixed,injection
+            if self.qwen4_fused and len(residual)>=32:
+                from .qwen4_hc import normalize
+                return self._qwen4_normalized(*normalize(self,residual),preserve_rows)
+            values = residual.float().reshape(len(residual),self.hc_count,-1)
+            normalized = values * torch.rsqrt(values.square().mean(-1,keepdim=True)+self.eps)
+            affine = 1.0 + self.norm_weight.float().reshape(self.hc_count,-1)
+            xn = (normalized*affine).to(residual.dtype).flatten(1)
+            return self._qwen4_normalized(residual,xn,preserve_rows)
         if self.backend=='triton':
             from . import hc_triton
             return self._mix_normalized(residual,hc_triton.norm(residual,self.norm_weight,self.eps,self.hc_count),preserve_rows)
@@ -132,6 +173,11 @@ class GatedResidualRef(nn.Module):
         return self._mix_normalized(residual, xn,preserve_rows)
 
     def combine_and_mix(self, residual, block_output, injection,preserve_rows=False):
+        if self.qwen4:
+            if self.qwen4_fused and not preserve_rows and len(residual)>=32:
+                from .qwen4_hc import normalize
+                return self._qwen4_normalized(*normalize(self,residual,block_output,injection),False)
+            return self.mix(self.combine(residual,block_output,injection),preserve_rows)
         if self.backend=='triton':
             from . import hc_triton
             combined,xn=hc_triton.combine_norm(residual,block_output,injection,self.norm_weight,self.eps,self.hc_count)
@@ -140,6 +186,8 @@ class GatedResidualRef(nn.Module):
         return self._mix_normalized(combined, xn,preserve_rows)
 
     def combine(self,residual,block_output,injection):
+        if self.qwen4:
+            return residual + (block_output[:,None,:]*injection[:,:,None]).flatten(1)
         if self.backend=='triton':
             from . import hc_triton
             return hc_triton.combine(residual,block_output,injection,self.hc_count)

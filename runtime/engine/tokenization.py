@@ -20,12 +20,23 @@ def generation_eos_ids(tokenizer,text_config,model_dir):
     return output
 
 
-def chat_token_ids(tokenizer,messages,thinking=False,tools=None,*,preserve_thinking=None):
+def native_qwen4_controls(tokenizer):
+    mapping=getattr(tokenizer,'special_tokens',None)
+    markers=('<think>','</think>','<tool_call>','</tool_call>','<|im_start|>','<|im_end|>','<|endoftext|>')
+    if isinstance(mapping,dict) and all(type(mapping.get(marker)) is int for marker in markers):
+        if callable(getattr(getattr(tokenizer,'model',None),'decode_single_token_bytes',None)):
+            return {marker:mapping[marker] for marker in markers}
+    return None
+
+
+def chat_token_ids(tokenizer,messages,thinking=False,tools=None,*,preserve_thinking=None,reasoning_effort=None):
     options={} if tools is None else {'tools':tools}
     if preserve_thinking is not None:
         if type(preserve_thinking) is not bool:
             raise ValueError('preserve_thinking must be a boolean or None')
         options['preserve_thinking']=preserve_thinking
+    if reasoning_effort is not None and native_qwen4_controls(tokenizer):
+        options['reasoning_effort']={'none':'off','medium':'high'}.get(reasoning_effort,reasoning_effort)
     encoded=tokenizer.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,
         enable_thinking=thinking,return_dict=False,**options)
     # Some checkpoint wrappers still return BatchEncoding even when the
@@ -49,6 +60,15 @@ def prompt_starts_in_reasoning(tokenizer,ids,*,tail_tokens=128):
     if type(tail_tokens) is not int or tail_tokens < 1:
         raise ValueError('tail_tokens must be a positive integer')
     if not ids:
+        return False
+    controls=native_qwen4_controls(tokenizer)
+    if controls:
+        tail=list(ids[-tail_tokens:])
+        boundary=controls['<|im_start|>']
+        for token in reversed(tail):
+            if token==controls['<think>']:return True
+            if token in (boundary,controls['</think>'],controls['<|im_end|>'],controls['<|endoftext|>']):
+                return False
         return False
     tail=tokenizer.decode(ids[-tail_tokens:],skip_special_tokens=False,
         clean_up_tokenization_spaces=False)

@@ -88,11 +88,24 @@ def verify_tree_reference(engine,tree,state,observer=None):
         outputs=[engine.verify_tokens(ids[0],state,lazy_prefixes=True,
             **({'observer':observer} if observer is not None else {}))]
     else:
-        if observer is not None:raise ValueError('Reference observers require one linear path')
+        if observer is not None and not getattr(engine,'row_exact_verification',False):
+            raise ValueError('Reference observers require one linear path')
         if not hasattr(engine,'_tree_reference_model'):
             engine._tree_reference_model=BatchMTPModel(engine)
         states=[EngineState(list(state.layers),list(state.tokens)) for _ in paths]
-        outputs=engine._tree_reference_model.verify(ids,states)
+        if observer is None:
+            outputs=engine._tree_reference_model.verify(ids,states)
+        else:
+            def collect(index,payload):
+                seen={}
+                offset=0
+                for path in paths:
+                    for row,node in enumerate(path):
+                        if node not in seen:seen[node]=offset+row
+                    offset+=len(path)
+                rows=[seen[node] for node in range(len(tree.tokens))]
+                observer(index,tuple(None if tensor is None else tensor[rows] for tensor in payload))
+            outputs=engine._tree_reference_model.verify(ids,states,observer=collect)
     tx=TreeVerification(engine,tree,state,paths,outputs)
     engine._pending_verification=tx
     return tx

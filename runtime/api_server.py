@@ -17,7 +17,7 @@ from fastapi import FastAPI,HTTPException,Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse,StreamingResponse
 
-from api_protocol import normalize_request,OutputFramer,RequestError
+from api_protocol import normalize_request,OutputFramer,Qwen4OutputFramer,RequestError
 from tool_schema import ToolSchemaError,ToolCallError
 from reasoning_control import ReasoningControl
 from output_decoder import IncrementalOutputDecoder
@@ -28,7 +28,7 @@ from preparation_executor import PreparationExecutor,PreparationFull
 from engine.speculative import generate_mtp
 from engine.request_control import GenerationCancelled
 from engine.prefix_cache import PrefixCache
-from engine.tokenization import chat_token_ids,generation_eos_ids,prompt_starts_in_reasoning
+from engine.tokenization import chat_token_ids,generation_eos_ids,native_qwen4_controls,prompt_starts_in_reasoning
 
 MODEL=os.environ.get('SPARK_MODEL_ID','qwen3.8-flash-next-gb10')
 # Legacy public constant for older callers/tests. Admission and metadata use
@@ -45,6 +45,19 @@ QSA_PREFILL_MODE=os.environ.get('SPARK_QSA_PREFILL_MODE','predecoded')
 DRAFT_TOP_K=int(os.environ.get('SPARK_DRAFT_TOPK','5'))
 LOG=logging.getLogger('spark_api')
 REASONING_EFFORTS=dict(none=0,low=1024,medium=4096,high=16384)
+
+
+def reasoning_efforts(runtime):
+    if getattr(runtime,'mode',None)!='continuous_mtp':return {}
+    return dict(REASONING_EFFORTS,xhigh=None) if getattr(runtime,'qwen4',False) else REASONING_EFFORTS
+
+
+def target_is_batched(runtime):
+    if getattr(runtime,'qwen4_graph_batch',False):
+        return True
+    return (getattr(runtime,'mtp_batch',False) and not getattr(getattr(runtime,'engine',None),'row_exact_verification',
+                                                             getattr(runtime,'qwen4',False))
+            and getattr(runtime,'speculation',{}).get('mode')!='tree')
 
 
 def public_error(error):
@@ -75,6 +88,8 @@ def request_http_error(error):
 
 def request_token_ids(tokenizer, options):
     extra = {} if options.get('preserve_thinking') is None else dict(preserve_thinking=options['preserve_thinking'])
+    if native_qwen4_controls(tokenizer):
+        extra['reasoning_effort']=options.get('reasoning_effort')
     return chat_token_ids(tokenizer,options['messages'],options['thinking'],options['tools'] or None,**extra)
 
 
@@ -83,12 +98,22 @@ def request_reasoning(tokenizer, ids, options, mode, eos):
     budget=options.get('thinking_budget')
     if budget is not None and (mode!='continuous_mtp' or not starts):
         raise RequestError('A thinking budget requires continuous_mtp and an open checkpoint think prompt.')
-    closing=list(map(int,tokenizer.encode('</think>',add_special_tokens=False))) if starts else []
-    opening=list(map(int,tokenizer.encode('<think>',add_special_tokens=False))) if starts else []
+    controls=native_qwen4_controls(tokenizer)
+    def marker(text):
+        return [controls[text]] if controls else list(map(int,tokenizer.encode(text,add_special_tokens=False)))
+    closing=marker('</think>') if starts else []
+    opening=marker('<think>') if starts else []
     if any(token in eos for token in closing):
         raise RequestError('The checkpoint closing think marker must not be EOS.')
     return starts,ReasoningControl(starts,options.get('reasoning_effort'),budget,closing,
                                   opening_ids=opening)
+
+
+def output_framer(tokenizer,eos,tools,emit,starts):
+    controls=native_qwen4_controls(tokenizer)
+    if controls:
+        return Qwen4OutputFramer(tokenizer,controls,eos,tools,emit,starts_in_reasoning=starts)
+    return OutputFramer(tools,emit,starts_in_reasoning=starts)
 
 
 QUEUE_TIMEOUT=float(os.environ.get('SPARK_QUEUE_TIMEOUT_SECONDS','120'))
@@ -121,7 +146,7 @@ class Job:
 
 DRAFT_VALUE=os.environ.get("SPARK_DRAFT_TOKENS","adaptive")
 DRAFT_TOKENS="adaptive" if DRAFT_VALUE=="adaptive" else int(DRAFT_VALUE)
-if DRAFT_TOKENS not in (1,2,"adaptive"):raise ValueError("Invalid MTP draft depth")
+if DRAFT_TOKENS not in (1,2,3,"adaptive"):raise ValueError("Invalid MTP draft depth")
 
 
 class Runtime:
@@ -132,6 +157,8 @@ class Runtime:
         self.speculation=settings(speculation)
         if self.speculation['mode']=='tree' and self.mode!='continuous_mtp':
             raise ValueError('Tree speculation requires continuous_mtp mode')
+        if self.mode == 'continuous_greedy':
+            self.speculation = dict(mode='none')
         self.continuous=self.mode!='serial_mtp'
         self.mtp_enabled=self.mode!='continuous_greedy'
         batch_flag=os.environ.get('SPARK_MTP_BATCH','0')
@@ -307,7 +334,22 @@ class Runtime:
         model_dir=os.environ.get('SPARK_MODEL_DIR','/model')
         self.cfg=json.loads((Path(model_dir)/'config.json').read_text())['text_config']
         self.validate_context_config(self.cfg)
-        self.tokenizer=AutoTokenizer.from_pretrained(model_dir,local_files_only=True,trust_remote_code=False)
+        self.qwen4=self.cfg.get('model_type')=='qwen4_moe_text'
+        if self.qwen4:
+            if self.speculation['mode']=='tree':
+                from engine.limits import VERIFY_ROWS
+                self.speculation['gdn_kernel']=False
+                self.speculation['max_nodes']=VERIFY_ROWS
+            from engine.run_qwen4 import load_config
+            self.cfg=load_config(model_dir)
+            tokenizer_dir=os.environ.get('SPARK_QWEN4_TOKENIZER_DIR')
+            if not tokenizer_dir:
+                raise ValueError('Set SPARK_QWEN4_TOKENIZER_DIR to the reviewed local Qwen4 tokenizer')
+            self.tokenizer=AutoTokenizer.from_pretrained(tokenizer_dir,local_files_only=True,trust_remote_code=True)
+            if not native_qwen4_controls(self.tokenizer):
+                raise ValueError('Qwen4 requires its native byte-level tokenizer')
+        else:
+            self.tokenizer=AutoTokenizer.from_pretrained(model_dir,local_files_only=True,trust_remote_code=False)
         self.eos=generation_eos_ids(self.tokenizer,self.cfg,model_dir)
         strategy=os.environ.get('SPARK_MOE_STRATEGY','heuristic')
         self.moe_strategy=None
@@ -320,13 +362,31 @@ class Runtime:
             self.moe_strategy=TunedTop10MoEDomain()
         elif strategy!='heuristic':raise ValueError('Unknown deterministic MoE strategy')
         store=WeightStore(model_dir,'cuda')
-        self.engine=GreedyEngineRef(store,self.cfg,activation_backend='sm121-native',router_backend='native',
-            moe_finalize='deterministic',expert_backend='flashinfer',head_backend='sm121',qsa_backend='triton',
-            resident_experts=True,graph_decode=True,graph_verify=self.mtp_enabled,
-            hc_projection_backend='sm121-two',kv_backend='auto')
+        if self.qwen4:
+            from engine.run_qwen4 import engine_options
+            if strategy!='heuristic':raise ValueError('Qwen4 uses its own expert kernel strategy')
+            native=os.environ.get('SPARK_QWEN4_NATIVE','1')=='1'
+            backend=os.environ.get('SPARK_QWEN4_EXPERT_BACKEND',self.cfg.get('ember_expert_format','w4a4'))
+            graphs=os.environ.get('SPARK_QWEN4_CUDA_GRAPHS','0')=='1'
+            target_batch=os.environ.get('SPARK_QWEN4_TARGET_BATCH','0')=='1'
+            if target_batch and self.cfg.get('ember_expert_format')=='w4a16':
+                raise ValueError('FP4-Local must use row-exact target verification until parity is established')
+            if target_batch and (not self.mtp_batch or self.speculation['mode']!='mtp'):
+                raise ValueError('Qwen4 batched targets require batched continuous MTP')
+            self.engine=GreedyEngineRef(store,self.cfg,**engine_options(backend,native,graphs,target_batch=target_batch))
+        else:
+            self.engine=GreedyEngineRef(store,self.cfg,activation_backend='sm121-native',router_backend='native',
+                moe_finalize='deterministic',expert_backend='flashinfer',head_backend='sm121',qsa_backend='triton',
+                resident_experts=True,graph_decode=True,graph_verify=self.mtp_enabled,
+                hc_projection_backend='sm121-two',kv_backend='auto')
+        adapter_dir = os.environ.get('SPARK_QWEN4_LORA_DIR')
+        if adapter_dir:
+            from engine.qwen4_lora import attach_adapter
+            print('QWEN4_LORA',attach_adapter(self.engine,adapter_dir),flush=True)
         self.gdn_nvfp4=dict(enabled=False)
         nvfp4_dir=os.environ.get('SPARK_GDN_NVFP4_DIR','')
         if nvfp4_dir:
+            if self.qwen4:raise ValueError('Qwen3.8 GDN checkpoint overrides are incompatible with Qwen4')
             # Offline GPTQ+low-rank NVFP4 W4A16 GDN qkvz/out_proj weights; every file is
             # hash-checked against the manifest before use.
             import hashlib
@@ -345,12 +405,31 @@ class Runtime:
             self.gdn_nvfp4=dict(enabled=True,projections=['qkvz','out'],attached=attached,
                                 manifest_sha256=expected,method=manifest.get('method'))
         draft_head=self.engine.logits
-        self.draft_head_metadata=dict(enabled=False,full_vocab_size=int(self.engine.head_qweight.shape[1]))
+        verify_graph=os.environ.get('SPARK_QWEN4_VERIFY_GRAPH','0')=='1'
+        self.qwen4_graph_batch=verify_graph and self.mtp_batch
+        if verify_graph:
+            if (not self.qwen4 or self.cfg.get('ember_expert_format')!='w4a16' or not native
+                    or self.mode!='continuous_mtp' or self.speculation['mode']!='mtp'
+                    or self.mtp_policy!='acceptance' or os.environ.get('SPARK_DFLASH_DIR')):
+                raise ValueError('Verification graph needs native FP4-Local and continuous MTP with acceptance policy')
+            if self.qwen4_graph_batch and (DRAFT_TOKENS not in (1,'adaptive') or not 2<=self.max_active<=4):
+                raise ValueError('Graph batches require one draft or adaptive and 2 to 4 active requests')
+            from engine.ops.qwen4_graph_head import MXHead, DraftMXHead
+            graph_head=MXHead(store)
+            draft_mx=os.environ.get('SPARK_QWEN4_DRAFT_MXFP8','0')=='1'
+            draft_head=DraftMXHead(store) if draft_mx else graph_head
+            self.speculation=dict(mode='mtp',verification_graph=True,draft_tokens=DRAFT_TOKENS,draft_mxfp8=draft_mx,
+                                  graph_batch=self.qwen4_graph_batch,
+                                  grouped_experts=os.environ.get('SPARK_QWEN4_GROUPED','0')=='1',
+                                  fused_hc=os.environ.get('SPARK_QWEN4_FUSED_HC','0')=='1',
+                                  graph_limit=int(os.environ.get('SPARK_QWEN4_GRAPH_LIMIT','32768')))
+        self.draft_head_metadata=dict(enabled=False,full_vocab_size=self.cfg['vocab_size'])
         vocab_path=os.environ.get('SPARK_DRAFT_VOCAB_PATH','')
         vocab_sha=os.environ.get('SPARK_DRAFT_VOCAB_SHA256','')
         if bool(vocab_path)!=bool(vocab_sha):
             raise ValueError('Draft vocabulary path and SHA256 must be supplied together')
         if vocab_path:
+            if self.qwen4:raise ValueError('Qwen4 requires its own compact draft vocabulary')
             if not self.mtp_enabled:raise ValueError('A compact draft head requires MTP')
             import hashlib
             from engine.draft_head import DraftVocabularyHead,tokenizer_vocabulary_requirements
@@ -365,6 +444,7 @@ class Runtime:
         if bool(deep_path)!=bool(deep_sha):
             raise ValueError('Deep draft vocabulary path and SHA256 must be supplied together')
         if deep_path:
+            if self.qwen4:raise ValueError('Qwen4 requires its own deep draft vocabulary')
             # Draft-only smaller head for recursive steps beyond the first proposal (single-lane deep drafting).
             import hashlib
             from engine.draft_head import DraftVocabularyHead,tokenizer_vocabulary_requirements
@@ -374,16 +454,27 @@ class Runtime:
                 deep_path,expected_manifest_sha256=deep_sha,expected_tokenizer_sha256=tokenizer_sha,
                 mandatory_ids=mandatory,defined_ids=defined)
             self.draft_head_metadata['deep_head']=deep_head.metadata
-        self.draft=(MTPDraft(store,self.cfg,self.engine.embedding,draft_head,top_k=DRAFT_TOP_K,kv_backend='auto')
+        draft_top_k=int(os.environ.get('SPARK_DRAFT_TOPK',str(self.cfg['num_experts_per_tok']))) if self.qwen4 else DRAFT_TOP_K
+        self.draft=(MTPDraft(store,self.cfg,self.engine.embedding,draft_head,top_k=draft_top_k,
+                            kv_backend=('paged' if native else 'contiguous') if self.qwen4 else 'auto',
+                            attention_backend='triton' if self.qwen4 and native else None)
                     if self.mtp_enabled else None)
         if self.draft is not None:self.draft.deep_head=deep_head
         if self.mode=='continuous_greedy':
             from engine.continuous import GreedyBatchRunner
-            self.batch_runner=GreedyBatchRunner(self.engine,self.prefix_cache)
+            self.batch_runner=GreedyBatchRunner(self.engine,self.prefix_cache,graph_decode=not self.qwen4)
         elif self.mode=='continuous_mtp':
             from engine.continuous_mtp import ContinuousMTPRunner
             tree_options={}
-            if self.speculation['mode']=='tree':
+            if verify_graph:
+                from engine.qwen4_graph_runner import GraphMTPRunner
+                ContinuousMTPRunner=GraphMTPRunner
+                tree_options=dict(limit=self.speculation['graph_limit'],target_head=graph_head)
+                if self.qwen4_graph_batch:
+                    from engine.qwen4_graph_batch import GraphBatchRunner
+                    ContinuousMTPRunner=GraphBatchRunner
+                    tree_options['max_lanes']=self.max_active
+            elif self.speculation['mode']=='tree':
                 from engine.tree_runner import TreeMTPRunner
                 ContinuousMTPRunner=TreeMTPRunner
                 tree_options=dict(tree_policy=self.speculation['policy'],tree_kernel=self.speculation['gdn_kernel'])
@@ -411,6 +502,8 @@ class Runtime:
             if callback and observed[-1]!=tuple(row['generated_ids']):raise RuntimeError('Streaming callback dropped tokens.')
             row['visible_text']=raw; rows.append(row); del state
         if rows[0]['generated_ids']!=rows[1]['generated_ids']:raise RuntimeError('Streaming changed model output.')
+        if self.qwen4_graph_batch:
+            self.batch_runner.warmup(ids,self.eos,PREFILL_CHUNK,rows[0]['generated_ids'])
         long_warmup=[]
         length=int(os.environ.get('SPARK_LONG_WARMUP_TOKENS','0'))
         if length:
@@ -439,10 +532,12 @@ class Runtime:
                     execution_mode=self.mode,max_active_requests=self.max_active,max_queued_requests=self.max_queued,
                     mtp_enabled=self.mtp_enabled,owned_graph_cache=self.continuous,
                     scheduling='cooperative_round_robin' if self.speculation['mode']=='tree' else 'decode_priority_batch' if self.mtp_batch else 'cooperative_round_robin' if self.mode=='continuous_mtp' else self.mode,
-                    batched_verification=self.mtp_batch and self.speculation['mode']!='tree',speculation=self.speculation,
+                    batched_verification=target_is_batched(self),speculation=self.speculation,
                     mtp_policy=self.mtp_policy if self.mtp_enabled else None,
                     batch_execution=self.batch_runner.snapshot() if self.mtp_batch else None,
                     experimental=self.mode=='continuous_mtp',
+                    model_architecture=self.cfg.get('model_type'),
+                    qwen4_adapter=getattr(self.engine,'qwen4_adapter',None),
                     moe_strategy=strategy,actual_moe_strategy_counts=self.moe_strategy.observed if self.moe_strategy else {},
                     prefix_cache_max_bytes=self.prefix_cache.max_bytes,
                     peak_allocated_gib=torch.cuda.max_memory_allocated()/2**30,
@@ -557,14 +652,18 @@ class Runtime:
                     first_output_seconds=time.perf_counter()-job.received
                 if options['stream']:job.events.put(('delta',value))
             starts,reasoning=request_reasoning(self.tokenizer,ids,options,self.mode,self.eos)
-            framer=OutputFramer(options['tools'],delta,starts_in_reasoning=starts)
+            framer=output_framer(self.tokenizer,self.eos,options['tools'],delta,starts)
             def on_tokens(tokens):
                 nonlocal emitted_count
+                new=tokens[emitted_count:]
                 emitted_count=len(tokens)
                 if job.cancel.is_set():raise GenerationCancelled()
-                visible=[token for token in tokens if token not in self.eos]
-                raw=self.tokenizer.decode(visible,skip_special_tokens=False,clean_up_tokenization_spaces=False).rstrip('\ufffd')
-                framer.feed(raw)
+                if isinstance(framer,Qwen4OutputFramer):
+                    framer.feed_tokens(new)
+                else:
+                    visible=[token for token in tokens if token not in self.eos]
+                    raw=self.tokenizer.decode(visible,skip_special_tokens=False,clean_up_tokenization_spaces=False).rstrip('\ufffd')
+                    framer.feed(raw)
                 reasoning.observe(tokens)
             def progress(phase,completed,checkpoint):
                 job.phase=phase;job.completed_prefill_tokens=completed;job.checkpoint_tokens=checkpoint
@@ -574,8 +673,11 @@ class Runtime:
                 del state
                 raise GenerationCancelled(job.phase,job.completed_prefill_tokens,job.checkpoint_tokens)
             # The final token can end in a partial UTF-8 sequence when length-limited.
-            visible=[token for token in row['generated_ids'] if token not in self.eos]
-            framer.feed(self.tokenizer.decode(visible,skip_special_tokens=False,clean_up_tokenization_spaces=False),final=True)
+            if isinstance(framer,Qwen4OutputFramer):
+                framer.feed_tokens(row['generated_ids'][emitted_count:],final=True)
+            else:
+                visible=[token for token in row['generated_ids'] if token not in self.eos]
+                framer.feed(self.tokenizer.decode(visible,skip_special_tokens=False,clean_up_tokenization_spaces=False),final=True)
             del state
             finish='tool_calls' if framer.calls else row['finish_reason']
             usage=dict(prompt_tokens=len(ids),completion_tokens=row['output_tokens'],total_tokens=len(ids)+row['output_tokens'],
@@ -675,8 +777,9 @@ class ContinuousRequest:
                 self.first_output_seconds=time.perf_counter()-job.received
             if self.options['stream']:job.events.put(('delta',value))
         starts,self.reasoning=request_reasoning(runtime.tokenizer,ids,self.options,runtime.mode,runtime.eos)
-        self.framer=OutputFramer(self.options['tools'],delta,starts_in_reasoning=starts)
-        self.output_decoder=IncrementalOutputDecoder(runtime.tokenizer,runtime.eos)
+        self.framer=output_framer(runtime.tokenizer,runtime.eos,self.options['tools'],delta,starts)
+        if not isinstance(self.framer,Qwen4OutputFramer):
+            self.output_decoder=IncrementalOutputDecoder(runtime.tokenizer,runtime.eos)
         def progress(phase,completed,checkpoint):
             job.phase=phase;job.completed_prefill_tokens=completed;job.checkpoint_tokens=checkpoint
         extra=dict(should_cancel=job.cancel.is_set) if runtime.mode=='continuous_mtp' else {}
@@ -704,8 +807,8 @@ class ContinuousRequest:
         if len(tokens)==self.emitted_count:return
         new_tokens=tokens[self.emitted_count:]
         self.emitted_count=len(tokens)
-        raw=self.output_decoder.feed(new_tokens)
-        self.framer.feed(raw)
+        if self.output_decoder is None:self.framer.feed_tokens(new_tokens)
+        else:self.framer.feed(self.output_decoder.feed(new_tokens))
         self.reasoning.observe(tokens)
         if self.runtime.mode=='continuous_mtp' and not self.generation.done:
             reason=('protocol_end_marker' if self.framer.mode=='end' else
@@ -774,7 +877,10 @@ class ContinuousRequest:
             # Drain and release model state before publishing terminal success.
             runtime.batch_runner.close(self.generation)
             self.closed=True
-            self.framer.feed(self.output_decoder.finish(row['generated_ids']),final=True)
+            if self.output_decoder is None:
+                self.framer.feed_tokens(row['generated_ids'][self.emitted_count:],final=True)
+            else:
+                self.framer.feed(self.output_decoder.finish(row['generated_ids']),final=True)
             finish='tool_calls' if self.framer.calls else row['finish_reason']
             usage=dict(prompt_tokens=job.input_tokens,completion_tokens=row['output_tokens'],
                 total_tokens=job.input_tokens+row['output_tokens'],
@@ -843,7 +949,7 @@ def create_app(runtime,key):
         authorize(request)
         return dict(object='list',data=[dict(id=MODEL,object='model',created=1790812800,owned_by='spark',
             context_window=getattr(runtime,'max_context',MAX_CONTEXT),
-            reasoning_efforts=REASONING_EFFORTS if getattr(runtime,'mode',None)=='continuous_mtp' else {},
+            reasoning_efforts=reasoning_efforts(runtime),
             max_output_tokens=getattr(runtime,'max_output',MAX_OUTPUT) or None,
             output_budget_policy=getattr(runtime,'output_budget_policy',
                 'remaining_context' if getattr(runtime,'max_output',MAX_OUTPUT)==0 else 'fixed_limit'))])
@@ -854,6 +960,13 @@ def create_app(runtime,key):
         scheduler=getattr(runtime,'scheduler',None)
         mode=getattr(runtime,'mode','serial_mtp')
         speculation=getattr(runtime,'speculation',dict(mode='mtp'))
+        graph_status={}
+        if speculation.get('verification_graph'):
+            cache=runtime.prefix_cache.snapshot()
+            cache['usage_ratio']=cache['bytes']/cache['max_bytes'] if cache['max_bytes'] else 0.
+            graph_status['prefix_cache']=cache
+            if getattr(runtime,'qwen4_graph_batch',False):
+                graph_status['batch_execution']=runtime.batch_runner.snapshot()
         return dict(execution_mode=mode,
             speculation=speculation,
             context_window_per_request=getattr(runtime,'max_context',MAX_CONTEXT),
@@ -864,9 +977,10 @@ def create_app(runtime,key):
             context_pool=runtime.context_pool.snapshot() if hasattr(runtime,'context_pool') else None,
             prepare_workers=getattr(runtime,'prepare_workers',0),
             mtp_enabled=mode in ('serial_mtp','continuous_mtp'),
-            reasoning_efforts=REASONING_EFFORTS if mode=='continuous_mtp' else {},
+            reasoning_efforts=reasoning_efforts(runtime),
             scheduling='cooperative_round_robin' if speculation['mode']=='tree' else 'decode_priority_batch' if getattr(runtime,'mtp_batch',False) else 'cooperative_round_robin' if mode=='continuous_mtp' else mode,
-            batched_verification=getattr(runtime,'mtp_batch',False) and speculation['mode']!='tree',experimental=mode=='continuous_mtp',
+            batched_verification=target_is_batched(runtime),experimental=mode=='continuous_mtp',
+            **graph_status,
             **(scheduler.snapshot() if scheduler else dict(max_active=1,
                 max_queued=getattr(runtime,'max_queued',1),events=[])))
 
@@ -875,7 +989,8 @@ def create_app(runtime,key):
         authorize(request)
         try:
             body=await request.json()
-            options=normalize_request(body,MODEL,getattr(runtime,'max_output',MAX_OUTPUT))
+            options=normalize_request(body,MODEL,getattr(runtime,'max_output',MAX_OUTPUT),
+                                      qwen4=getattr(runtime,'qwen4',False))
             if options.get('thinking_budget') is not None and getattr(runtime,'mode',None)!='continuous_mtp':
                 raise RequestError('Finite thinking budgets currently require continuous_mtp.')
         except (ValueError,TypeError,AttributeError) as error:

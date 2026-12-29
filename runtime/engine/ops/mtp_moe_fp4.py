@@ -27,7 +27,7 @@ def quantize_bank(bank):
 
 
 @tr.jit
-def _gate_up(X, IDS, W, S, GS, H, TOPK: tl.constexpr, I: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+def _gate_up(X, IDS, W, S, GS, H, SPLIT: tl.constexpr, TOPK: tl.constexpr, I: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     j = tl.program_id(0); nt = tl.program_id(1)
     t = j // TOPK
     e = tl.load(IDS + j).to(tl.int64)
@@ -42,9 +42,14 @@ def _gate_up(X, IDS, W, S, GS, H, TOPK: tl.constexpr, I: tl.constexpr, K: tl.con
         x = tl.load(X + t*K + k[None, :] + r[:, None]*0, (r[:, None] == 0), 0.0)
         up += tl.dot(x, tl.trans(_decode(Wb, Sb, n, kb, BN, BK, K2, KS)))
         gate += tl.dot(x, tl.trans(_decode(Wb, Sb, I + n, kb, BN, BK, K2, KS)))
-    g13 = tl.load(GS + e)
-    g = (gate*g13).to(tl.bfloat16).to(tl.float32)
-    h = (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32) * (up*g13).to(tl.bfloat16).to(tl.float32)
+    if SPLIT:
+        gu = tl.load(GS + 2*e)
+        gg = tl.load(GS + 2*e + 1)
+    else:
+        gu = tl.load(GS + e)
+        gg = gu
+    g = (gate*gg).to(tl.bfloat16).to(tl.float32)
+    h = (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32) * (up*gu).to(tl.bfloat16).to(tl.float32)
     hv = tl.sum(tl.where(r[:, None] == 0, h, 0.0), 0)
     tl.store(H + j*I + n, hv.to(tl.bfloat16))
 
@@ -84,7 +89,7 @@ def routed(x, weights, ids, w13, s13, g13, w2, s2, g2, *, bn_up=64, bn_down=64, 
     h = torch.empty(jobs, inter, device=x.device, dtype=torch.bfloat16)
     p = torch.empty(jobs, hid, device=x.device, dtype=torch.float32)
     y = torch.empty(rows, hid, device=x.device, dtype=x.dtype)
-    _gate_up[(jobs, inter//bn_up)](x.contiguous(), ids, w13, s13, g13, h, topk, inter, hid, bn_up, bk, num_warps=warps, num_stages=stages)
+    _gate_up[(jobs, inter//bn_up)](x.contiguous(), ids, w13, s13, g13, h, g13.ndim == 2, topk, inter, hid, bn_up, bk, num_warps=warps, num_stages=stages)
     _down[(jobs, hid//bn_down)](h, ids, wt, w2, s2, g2, p, hid, inter, bn_down, bk, num_warps=warps, num_stages=stages)
     _combine[(rows, hid//512)](p, y, topk, hid, 512, num_warps=4)
     return y

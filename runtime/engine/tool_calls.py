@@ -34,10 +34,14 @@ def _decode(raw,schema,*,tool,param,root):
 
 
 def parse_tool_calls(text,tools):
-    available={t['function']['name']:t['function'] for t in tools}
     blocks=re.findall(r'<tool_call>(.*?)</tool_call>',text,re.DOTALL)
     if text.count('<tool_call>')!=len(blocks) or text.count('</tool_call>')!=len(blocks):
         raise ToolCallError('Incomplete tool-call block')
+    return parse_tool_call_bodies(blocks,tools)
+
+
+def parse_tool_call_bodies(blocks,tools):
+    available={t['function']['name']:t['function'] for t in tools}
     result=[]
     for block in blocks:
         match=re.fullmatch(r'\s*<function=([^>]+)>(.*?)</function>\s*',block,re.DOTALL)

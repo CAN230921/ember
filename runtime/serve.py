@@ -1,4 +1,4 @@
-"""Ember entrypoint: install the SM121 optimizers, then start the API server.
+"""Prepare the checkpoint's SM121 runtime and start the API server.
 
 The optimizers write a copy of the MoE kernel module and generated CUDA-graph
 helpers into a fresh writable workspace (SPARK_LAB_DIR, default /lab). Keep the
@@ -28,19 +28,27 @@ def prepare_leaf(root,work):
 def install():
     global _installed
     if _installed:raise RuntimeError('Refusing to install runtime patches twice')
-    prepare_leaf(ROOT,LAB)
     receipt=LAB/'install.json'
     if receipt.exists():raise RuntimeError('Refusing to reuse an optimizer installation workspace')
     # Optional: point at an unpacked nvidia-cutlass-dsl tree instead of the installed package.
     dsl=os.environ.get('SPARK_CUTLASS_DSL_DIR')
     if dsl:sys.path.insert(0,dsl)
     sys.path.insert(0,str(ROOT))
-    adapter=importlib.import_module('moe_adapter')
-    state=importlib.import_module('state_opt')
-    # Order matters: the state optimizer patches graphs built on the MoE adapter.
-    adapter.install();adapter.MODE='candidate';adapter.SHADOW=False
-    state.install();state.MODE='abc'
-    result=dict(optimizer='abc',moe_backend='candidate',model_loaded=False)
+    config=Path(os.environ.get('SPARK_MODEL_DIR','/model'))/'config.json'
+    model_type=json.loads(config.read_text()).get('text_config',{}).get('model_type') if config.is_file() else None
+    if model_type=='qwen4_moe_text':
+        from engine.run_qwen4 import load_config
+        profile = load_config(config.parent)
+        result=dict(optimizer='qwen4',moe_backend=os.environ.get('SPARK_QWEN4_EXPERT_BACKEND',profile.get('ember_expert_format','w4a4')),
+                    model_loaded=False)
+    else:
+        prepare_leaf(ROOT,LAB)
+        adapter=importlib.import_module('moe_adapter')
+        state=importlib.import_module('state_opt')
+        # Order matters: the state optimizer patches graphs built on the MoE adapter.
+        adapter.install();adapter.MODE='candidate';adapter.SHADOW=False
+        state.install();state.MODE='abc'
+        result=dict(optimizer='abc',moe_backend='candidate',model_loaded=False)
     with receipt.open('x') as stream:stream.write(json.dumps(result,indent=2)+'\n')
     _installed=True
     return result

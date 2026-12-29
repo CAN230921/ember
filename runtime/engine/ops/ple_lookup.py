@@ -136,10 +136,12 @@ class NGramHasher:
 
 
 class DiskPleTable:
-    def __init__(self, model_dir, prefix, cache_rows=65536):
+    def __init__(self, model_dir, prefix, cache_rows=65536, *, _scale_plane=False):
         root=Path(model_dir)
         index=json.loads((root/'model.safetensors.index.json').read_text())['weight_map']
-        pattern=re.compile(re.escape(prefix)+r'\.shard_(\d+)\.weight$')
+        nvfp4 = prefix+'.weight_scale_2' in index
+        suffix = 'weight_scale' if _scale_plane else 'weight'
+        pattern=re.compile(re.escape(prefix)+r'\.shard_(\d+)\.'+suffix+'$')
         headers,shards={},{}
         for name,filename in index.items():
             match=pattern.fullmatch(name)
@@ -151,12 +153,19 @@ class DiskPleTable:
             header,start=headers[filename]
             item=header[name]
             meta=header.get('__metadata__') or {}
-            fmt=('fp8' if item['dtype']=='F8_E4M3' else meta.get('ple_format','int4g32') if item['dtype']=='U8' else None)
+            fmt={'F8_E4M3':'fp8','BF16':'bf16','U8':meta.get('ple_format','int4g32')}.get(item['dtype'])
+            if nvfp4:
+                expected = 'F8_E4M3' if _scale_plane else 'U8'
+                if item['dtype'] != expected:
+                    raise ValueError(f'Expected {expected} PLE tensor at {name}')
+                fmt = 'nvfp4_scale' if _scale_plane else 'nvfp4'
             if len(item['shape'])!=2 or fmt not in PLE_FORMATS or PLE_FORMATS[fmt] not in (None,item['shape'][1]):
                 raise ValueError('Unsupported PLE table format: '+str((item['dtype'],item['shape'],fmt)))
             if getattr(self,'format',fmt)!=fmt:raise ValueError('Mixed PLE shard formats')
             self.format=fmt
             rows,width=item['shape']
+            if fmt=='bf16':
+                width*=2
             if item['data_offsets'][1]-item['data_offsets'][0]!=rows*width:
                 raise ValueError('Invalid shard byte count')
             shards[int(match.group(1))]=(root/filename,start+item['data_offsets'][0],rows,width)
@@ -199,6 +208,12 @@ class DiskPleTable:
         self.cache_rows=max(0,int(cache_rows))
         self.cache=OrderedDict()
         self.last_stats={}
+        self.scales = None
+        if nvfp4 and not _scale_plane:
+            self.scales = DiskPleTable(model_dir,prefix,cache_rows,_scale_plane=True)
+            if (self.scales.width*8 != self.width or
+                    tuple(map(len,self.scales.maps)) != tuple(map(len,self.maps))):
+                raise ValueError('Mismatched NVFP4 PLE weight and scale shards')
 
     def _fd(self, shard):
         if self._fds[shard] is None:
@@ -244,7 +259,11 @@ class DiskPleTable:
     def _run(self):
         while True:
             produce=self._jobs.get()
-            try:self.willneed(produce())
+            try:
+                rows = produce()
+                self.willneed(rows)
+                if self.scales is not None:
+                    self.scales.willneed(rows)
             except Exception:self.io_stats['async_errors']+=1
 
     def gather(self, ids):
@@ -279,7 +298,7 @@ class DiskPleTable:
             'gather_ms':(time.perf_counter()-begin)*1000}
         return rows[inverse].reshape(*ids.shape,self.width)
 
-    def lookup(self, ids, device='cpu'):
+    def _read(self, ids, device):
         if self.resident is not None:
             begin=time.perf_counter()
             ids=np.asarray(ids,dtype=np.int64)
@@ -290,11 +309,20 @@ class DiskPleTable:
         else:
             rows=self.gather(ids)
             raw=torch.from_numpy(rows.copy()).to(device=device)
-        if self.format!='fp8':return raw.flatten(-2)   # uint8 rows; PLERef.core dequantises
-        return raw.view(torch.float8_e4m3fn).flatten(-2)
+        return raw
+
+    def lookup(self, ids, device='cpu'):
+        raw = self._read(ids, device)
+        if self.scales is not None:
+            # Preserve the head dimension until paired scales have been gathered.
+            raw = torch.cat((raw,self.scales._read(ids, device)), dim=-1)
+        dtype={'fp8':torch.float8_e4m3fn,'bf16':torch.bfloat16}.get(self.format)
+        if dtype is not None:
+            raw=raw.view(dtype)
+        return raw.flatten(-2)   # PLERef.core handles quantized rows
 
 
-PLE_FORMATS = {'fp8': None, 'int4g32': INT4_ROW_BYTES,   # row bytes; FP8 width is free (as before)
+PLE_FORMATS = {'nvfp4': None, 'nvfp4_scale': None, 'fp8': None, 'bf16': None, 'int4g32': INT4_ROW_BYTES,
                'tern_g32_rot': tern_row_bytes(32), 'tern_g32_none': tern_row_bytes(32),
                'tern_g16_rot': tern_row_bytes(16), 'tern_g16_none': tern_row_bytes(16)}
 

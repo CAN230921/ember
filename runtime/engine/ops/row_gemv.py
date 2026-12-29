@@ -93,13 +93,39 @@ SMALL = os.environ.get('SPARK_ROW_GEMV_SMALL', '0') == '1'
 # Opt-in for deep single-lane verification (up to VERIFY_ROWS rows): every verified per-row projection
 # (router, GDN ba, QSA indexer, PLE key/value) takes one traversal from its MIN_ROWS rows on.
 DEEP = os.environ.get('SPARK_ROW_GEMV_DEEP', '0') == '1'
+LOCAL_ROWS = os.environ.get('SPARK_QWEN4_FUSED_HC', '0') == '1'
 
 
 def per_row_linear(x, weight):
     """torch.cat([F.linear(r, weight) for r in x.split(1)]), in one launch when opted in and verified."""
     shape = tuple(weight.shape); rows = x.shape[0]
+    if (LOCAL_ROWS and shape in ((256,2048),(64,2048)) and 6<=rows<=8
+            and x.dtype==torch.bfloat16 and weight.dtype==x.dtype and weight.is_contiguous()
+            and x.stride(1)==1 and x.shape[1]==2048):
+        # Native Qwen4 router and GDN B/A use the 32-lane GEMV order.
+        n,k=shape
+        y=x.new_empty((rows,n))
+        _rows_gemv[(n//2,)](x,weight,y,rows,n,k,x.stride(0),8,2,8,32,
+                             num_warps=2,num_stages=2)
+        return y
     if ((SMALL and 2 <= rows or DEEP and shape in VERIFIED and MIN_ROWS[shape[0]] <= rows)
             and shape in VERIFIED and rows <= 16 and x.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16 and weight.is_contiguous() and x.stride(1) == 1):
         return rows_linear(x, weight)
     return torch.cat([F.linear(row, weight) for row in x.split(1)])
+
+
+
+def qwen4_head(x, weight, *, bn=8, warps=4, stages=2, unroll=8):
+    """Share BF16 head reads across Qwen4 verifier rows, retaining 16-lane GEMV order."""
+    m, k = x.shape
+    if (not 1<=m<=8 or weight.shape!=(248320,2048) or k!=2048
+            or x.dtype!=torch.bfloat16 or weight.dtype!=torch.bfloat16
+            or not weight.is_contiguous() or x.stride(1)!=1
+            or not x.is_cuda or weight.device!=x.device or 128%unroll):
+        raise ValueError('Expected one to eight native BF16 Qwen4 head rows')
+    n = weight.shape[0]
+    y = torch.empty((m,n),device=x.device,dtype=x.dtype)
+    _rows_gemv[(tr.cdiv(n,bn),)](x,weight,y,m,n,k,x.stride(0),tr.next_power_of_2(m),bn,
+                                  unroll,16,num_warps=warps,num_stages=stages)
+    return y
